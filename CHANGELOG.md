@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.0 — 2026-11-28
+
+### Fixed
+
+- Segment-to-revenue ribbons use the resolved revenue color at alpha 0.42. They were still `#3B5B8C`, so the inflow stayed navy after the logo color was applied to the revenue node and labels. Segment node bars stay `#3B5B8C`.
+
+### Added
+
+- A near-black logo (OKLab L under 0.25 and chroma under 0.06) uses its accent when one exists: the most common chromatic color (chroma at least 0.06) that is at least 2% of the opaque ink and CIEDE2000 at least 12 from the main color. The JSON `revenue_color` object adds `main` and `accent`. Source is `logo_accent` when that accent is used unchanged. The white, contrast, and CIEDE2000 18 guards still run after the accent is chosen. An explicit `--revenue-color` hex still wins.
+
 ## 1.3.0 — 2026-11-28
 
 ### Added

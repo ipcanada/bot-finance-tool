@@ -61,6 +61,16 @@ MIN_DELTA_E = 18.0
 MIN_CONTRAST = 3.0
 NEAR_WHITE_L = 0.90
 NEAR_WHITE_CHROMA = 0.06
+# Near-black wordmarks (OKLab L under 0.25 and chroma under 0.06) yield to a
+# chromatic accent when that accent is at least 2% of the opaque ink.
+NEAR_BLACK_L = 0.25
+NEAR_BLACK_CHROMA = 0.06
+ACCENT_CHROMA = 0.06
+ACCENT_MIN_SHARE = 0.02
+ACCENT_MIN_DELTA_E = 12.0
+# Segment inflow ribbons use the revenue color at this alpha so the hue
+# still shows on #ECECEC without turning into a solid bar.
+REVENUE_RIBBON_ALPHA = 0.42
 _BG_RGB = (0xEC, 0xEC, 0xEC)
 _COST_RGB = (0xD9, 0x53, 0x4F)
 _PROFIT_RGB = (0x2E, 0x9E, 0x5B)
@@ -320,7 +330,12 @@ def _shift_off_reserved(rgb):
     return best if best is not None else _NAVY_RGB
 
 
-def resolve_revenue_color(detected_rgb, explicit=None):
+def _is_near_black(rgb):
+    L, A, B = srgb_to_oklab(rgb)
+    return L < NEAR_BLACK_L and math.hypot(A, B) < NEAR_BLACK_CHROMA
+
+
+def resolve_revenue_color(detected_rgb, explicit=None, unchanged_source="logo", unchanged_reason=None):
     """Pick the revenue node and label color.
 
     `explicit` is an #RRGGBB (or None / "auto") and wins unchanged, including
@@ -354,21 +369,23 @@ def resolve_revenue_color(detected_rgb, explicit=None):
             "reason": "logo color is white or near-white on the chart background",
         }
     adjusted = detected_rgb
-    reason = "taken from the logo"
-    source = "logo"
+    reason = unchanged_reason or "taken from the logo"
+    source = unchanged_source
+    adjustments = []
     if contrast_ratio(adjusted) < MIN_CONTRAST:
         adjusted = _darken_for_contrast(adjusted)
         source = "shifted"
-        reason = "logo color was too close to the background and was darkened"
+        adjustments.append("darkened to clear 3:1 contrast on the background")
     if not _separated(adjusted):
         shifted = _shift_off_reserved(adjusted)
         if shifted != adjusted:
             adjusted = shifted
             source = "shifted"
-            reason = (
-                f"logo color was within CIEDE2000 {MIN_DELTA_E:g} of the cost red or the profit green "
-                "and was shifted, keeping the same hue family where possible"
+            adjustments.append(
+                f"moved at least CIEDE2000 {MIN_DELTA_E:g} from the cost red and the profit green"
             )
+    if adjustments:
+        reason = "logo color was " + ", and ".join(adjustments)
     return {
         "detected": detected_hex,
         "final": rgb_to_hex(adjusted),
@@ -377,11 +394,11 @@ def resolve_revenue_color(detected_rgb, explicit=None):
     }
 
 
-def dominant_opaque_color(rgba):
-    """Mode of the opaque pixels, ignoring transparency and near-background ink.
+def opaque_color_palette(rgba):
+    """Opaque colors, most common first, ignoring transparency and near-background ink.
 
     `rgba` is an HxWx4 uint8 array. Antialiased fringes (alpha under 200) are
-    left out so a black wordmark stays black. Returns an (r, g, b) tuple or None.
+    left out. Each entry is ``{"rgb", "count", "share"}`` of the kept pixels.
     """
     import numpy as np
     array = np.asarray(rgba)
@@ -396,25 +413,69 @@ def dominant_opaque_color(rgba):
     if not np.any(keep):
         keep = opaque
     if not np.any(keep):
-        return None
+        return []
     pixels = rgb[keep]
+    total = int(pixels.shape[0])
     bins = (pixels // 8).astype(np.int32)
     keys = bins[:, 0] * 32 * 32 + bins[:, 1] * 32 + bins[:, 2]
     order = np.argsort(keys)
     keys = keys[order]
     pixels = pixels[order]
-    best_count = -1
-    best = None
+    found = []
     start = 0
     for index in range(1, len(keys) + 1):
         if index == len(keys) or keys[index] != keys[start]:
             count = index - start
-            if count > best_count:
-                best_count = count
-                block = pixels[start:index].astype(np.int32)
-                best = tuple(int(round(float(v))) for v in block.mean(axis=0))
+            block = pixels[start:index].astype(np.int32)
+            color = tuple(int(round(float(v))) for v in block.mean(axis=0))
+            found.append({"rgb": color, "count": count, "share": count / total})
             start = index
-    return best
+    found.sort(key=lambda item: item["count"], reverse=True)
+    return found
+
+
+def dominant_opaque_color(rgba):
+    """Most common opaque color, or None when the image has no ink."""
+    palette = opaque_color_palette(rgba)
+    return palette[0]["rgb"] if palette else None
+
+
+def pick_logo_accent(palette, main_rgb):
+    """Chromatic accent on a near-black wordmark, or None.
+
+    The accent is the most common color with OKLab chroma at least 0.06,
+    at least 2% of the opaque ink, and CIEDE2000 at least 12 from the main color.
+    """
+    if main_rgb is None or not _is_near_black(main_rgb):
+        return None
+    for entry in palette:
+        if entry["share"] < ACCENT_MIN_SHARE:
+            continue
+        rgb = entry["rgb"]
+        _L, A, B = srgb_to_oklab(rgb)
+        if math.hypot(A, B) < ACCENT_CHROMA:
+            continue
+        if ciede2000_rgb(rgb, main_rgb) < ACCENT_MIN_DELTA_E:
+            continue
+        return rgb
+    return None
+
+
+def revenue_color_from_image(rgba, explicit=None):
+    """Resolve revenue color from a rasterized logo, including a near-black accent."""
+    palette = opaque_color_palette(rgba)
+    main = palette[0]["rgb"] if palette else None
+    accent = pick_logo_accent(palette, main)
+    chosen = accent if accent is not None else main
+    report = resolve_revenue_color(
+        chosen,
+        explicit=explicit,
+        unchanged_source="logo_accent" if accent is not None else "logo",
+        unchanged_reason="accent color on a near-black logo" if accent is not None else "taken from the logo",
+    )
+    report["main"] = rgb_to_hex(main) if main is not None else None
+    report["accent"] = rgb_to_hex(accent) if accent is not None else None
+    return report
 
 
 def matplotlib_available():
@@ -1411,9 +1472,13 @@ def render_chart(spec, out_path, *, svg_path=None, width=1280, height=720, dpi=1
         logo_width = 320.0 * lay["sx"]
     logo_path = str(logo_path) if logo_path else None
     logo_image = _open_image(logo_path) if logo_path else None
-    detected = dominant_opaque_color(np.array(logo_image)) if logo_image is not None else None
     try:
-        color_report = resolve_revenue_color(detected, explicit=spec.get("revenue_color"))
+        if logo_image is not None:
+            color_report = revenue_color_from_image(np.array(logo_image), explicit=spec.get("revenue_color"))
+        else:
+            color_report = resolve_revenue_color(None, explicit=spec.get("revenue_color"))
+            color_report["main"] = None
+            color_report["accent"] = None
     except SpecError:
         plt.close(fig)
         raise
@@ -1460,6 +1525,8 @@ def render_chart(spec, out_path, *, svg_path=None, width=1280, height=720, dpi=1
             "detected": color_report["detected"],
             "final": color_report["final"],
             "source": color_report["source"],
+            "main": color_report.get("main"),
+            "accent": color_report.get("accent"),
         },
         "notes": notes,
     }
@@ -1518,7 +1585,7 @@ def _draw_positive(ax, spec, lay, labels, txt, node, ribbon, revenue_color):
     dest = revenue_y
     for item, height, label in zip(spec["segments"], heights, labels["segments"]):
         node(x0, seg_y, height, SEG)
-        ribbon(x0 + nw, seg_y, height, x1, dest, height, SEG, 0.30)
+        ribbon(x0 + nw, seg_y, height, x1, dest, height, revenue_color, REVENUE_RIBBON_ALPHA)
         txt(x0 - 10 * sx, seg_y + max(height, 2.5 * sy) / 2.0, label, _semi(), 11.5, ha="right", color=revenue_color)
         seg_y += height + gap_seg
         dest += height
@@ -1597,9 +1664,9 @@ def _draw_signed(ax, spec, lay, labels, txt, node, ribbon, revenue_color):
     seg_y = revenue_y + rev_h / 2.0 - total / 2.0
     dest = revenue_y
     for item, height, label in zip(spec["segments"], heights, labels["segments"]):
-        color = SEG if item["value"] >= 0 else RED
-        node(x0, seg_y, height, color)
-        ribbon(x0 + nw, seg_y, height, x1, dest, height, color, 0.30)
+        node(x0, seg_y, height, SEG if item["value"] >= 0 else RED)
+        ribbon_color = revenue_color if item["value"] >= 0 else RED
+        ribbon(x0 + nw, seg_y, height, x1, dest, height, ribbon_color, REVENUE_RIBBON_ALPHA if item["value"] >= 0 else 0.30)
         txt(
             x0 - 10 * sx, seg_y + max(height, 2.5 * sy) / 2.0, label, _semi(), 11.5,
             ha="right", color=revenue_color if item["value"] >= 0 else RED,

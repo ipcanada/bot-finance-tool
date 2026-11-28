@@ -332,10 +332,75 @@ class RevenueColorTests(unittest.TestCase):
         self.assertEqual(income_sankey.dominant_opaque_color(white), (255, 255, 255))
         self.assertEqual(income_sankey.resolve_revenue_color((255, 255, 255))["final"], "#14213D")
 
+    def _swatch(self, colors):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        image = np.zeros((100, 100, 4), dtype=np.uint8)
+        x = 0
+        for rgb, width in colors:
+            image[:, x:x + width, 0] = rgb[0]
+            image[:, x:x + width, 1] = rgb[1]
+            image[:, x:x + width, 2] = rgb[2]
+            image[:, x:x + width, 3] = 255
+            x += width
+        return image
+
+    def test_accent_on_black_plus_orange(self):
+        image = self._swatch([((0x17, 0x1D, 0x27), 80), ((0xFF, 0x62, 0x01), 20)])
+        report = income_sankey.revenue_color_from_image(image)
+        self.assertEqual(report["main"], "#171D27")
+        self.assertEqual(report["accent"], "#FF6201")
+        self.assertEqual(report["detected"], "#FF6201")
+        final = income_sankey.parse_hex_color(report["final"])
+        self.assertGreaterEqual(income_sankey.ciede2000_rgb(final, (0xD9, 0x53, 0x4F)), income_sankey.MIN_DELTA_E)
+        self.assertGreaterEqual(income_sankey.ciede2000_rgb(final, (0x2E, 0x9E, 0x5B)), income_sankey.MIN_DELTA_E)
+        self.assertGreaterEqual(income_sankey.contrast_ratio(final), income_sankey.MIN_CONTRAST)
+        # Still orange: red dominates, blue stays small. #FF6201 itself is 18.3 from
+        # the cost red but only 2.54:1 on the background, so the guard darkens it.
+        self.assertGreater(final[0], 180)
+        self.assertGreater(final[0], final[1] + 80)
+        self.assertLess(final[2], 40)
+        self.assertIn(report["source"], ("logo_accent", "shifted"))
+
+    def test_black_only_logo_keeps_black(self):
+        image = self._swatch([((0, 0, 0), 100)])
+        report = income_sankey.revenue_color_from_image(image)
+        self.assertEqual(report["main"], "#000000")
+        self.assertIsNone(report["accent"])
+        self.assertEqual(report["final"], "#000000")
+        self.assertEqual(report["source"], "logo")
+
+    def test_white_logo_image_is_navy(self):
+        image = self._swatch([((255, 255, 255), 100)])
+        report = income_sankey.revenue_color_from_image(image)
+        self.assertEqual(report["main"], "#FFFFFF")
+        self.assertIsNone(report["accent"])
+        self.assertEqual(report["final"], "#14213D")
+        self.assertEqual(report["source"], "navy")
+
+    def test_red_logo_image_is_shifted_off_cost_red(self):
+        image = self._swatch([((0xD9, 0x53, 0x4F), 100)])
+        report = income_sankey.revenue_color_from_image(image)
+        self.assertEqual(report["main"], "#D9534F")
+        self.assertIsNone(report["accent"])
+        final = income_sankey.parse_hex_color(report["final"])
+        self.assertNotEqual(report["final"], "#D9534F")
+        self.assertGreaterEqual(income_sankey.ciede2000_rgb(final, (0xD9, 0x53, 0x4F)), income_sankey.MIN_DELTA_E)
+        self.assertEqual(report["source"], "shifted")
+
+    def test_tiny_accent_is_ignored(self):
+        image = self._swatch([((0, 0, 0), 99), ((0xFF, 0x62, 0x01), 1)])
+        report = income_sankey.revenue_color_from_image(image)
+        self.assertEqual(report["main"], "#000000")
+        self.assertIsNone(report["accent"])
+        self.assertEqual(report["final"], "#000000")
+
 
 class CommandTests(unittest.TestCase):
     def test_version_and_doctor_report_charting(self):
-        self.assertEqual(fin.__version__, "1.3.0")
+        self.assertEqual(fin.__version__, "1.4.0")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = fin.main(["doctor"])
@@ -524,6 +589,27 @@ class RenderTests(unittest.TestCase):
             self.assertGreater(int(left.sum()), 400, "left logo color was recolored")
             self.assertGreater(int(right.sum()), 400, "right logo color was recolored")
             self.assertIn(detected, ((180, 20, 40), (10, 40, 160)))
+
+    def test_segment_ribbons_use_revenue_color(self):
+        import numpy as np
+        from PIL import Image
+
+        spec = dict(income_sankey.load_spec(EXAMPLE_JSON))
+        spec["revenue_color"] = "#FF00FF"
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "ribbons.png"
+            income_sankey.render_chart(spec, out)
+            pixels = np.array(Image.open(out).convert("RGBA"))
+            # Space segment node is the blue bar. The ribbon just to its right
+            # should be magenta at 0.42 over #ECECEC, not the old #3B5B8C wash.
+            node = pixels[228, 239, :3].astype(int)
+            self.assertLess(abs(int(node[2]) - 0x8C), 30)
+            self.assertLess(abs(int(node[0]) - 0x3B), 30)
+            ribbon = pixels[220:240, 280:360, :3].astype(int)
+            mean = ribbon.mean(axis=(0, 1))
+            self.assertGreater(mean[0], 200)
+            self.assertGreater(mean[2], 200)
+            self.assertLess(mean[1], 170)
 
 
 if __name__ == "__main__":

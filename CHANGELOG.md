@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.1 — 2026-12-01
+
+### Fixed
+
+- Segment node bars use the resolved revenue color, the same color as the Net sales bar, whether that color comes from the logo, an accent, the navy fallback, or `--revenue-color`. A negative segment stays red. The old segment blue `#3B5B8C` is gone.
+
 ## 1.4.0 — 2026-11-28
 
 ### Fixed

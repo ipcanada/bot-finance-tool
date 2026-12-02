@@ -5,7 +5,8 @@
     "Income-statement Sankey charts via fin.py chart (v1.2.0–v1.4.1), with logo-matched revenue color",
     "Weekly index earnings calendars and an index registry",
     "Refreshed install steps (matplotlib and cairosvg for charts; fin.py v1.4.1)",
-    "New bot-template-update skill: check the installed template version and offer an in-place upgrade or a fresh bot from the new template"
+    "New bot-template-update skill: check the installed template version and offer an in-place upgrade or a fresh bot from the new template",
+    "Required pre-export check (fact-check, source accuracy, prompt leakage incl. file metadata) before any PDF, chart or image export"
   ],
   "template_name": "Gordon Gekko · Finance Research Analyst",
   "share_link": "https://x.ai/bot/MpSBywr-R7dfRg0HeFeNu",
@@ -23,7 +24,7 @@
     {
       "name": "finance-market-data",
       "path": "template/skills/finance-market-data.md",
-      "description": "Use before pulling any market or company number (price, market cap, financial statements, EPS, consensus, peers, news, filings, transcripts) for any finance task, or before drawing an income-statement Sankey chart with fin.py. Explains the fin.py CLI, which source to trust for what, the chart layout rules, and the citation rules every number must follow. Load it alongside any other finance skill."
+      "description": "Use before pulling any market or company number (price, market cap, financial statements, EPS, consensus, peers, news, filings, transcripts) for any finance task, before drawing an income-statement Sankey chart with fin.py, or before exporting any report, PDF, chart or image. Explains the fin.py CLI, which source to trust for what, the chart layout rules, the citation rules every number must follow, and the required pre-export check for correctness, accuracy and prompt leakage. Load it alongside any other finance skill."
     },
     {
       "name": "company-initiating-research",

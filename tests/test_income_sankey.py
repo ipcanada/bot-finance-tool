@@ -400,7 +400,7 @@ class RevenueColorTests(unittest.TestCase):
 
 class CommandTests(unittest.TestCase):
     def test_version_and_doctor_report_charting(self):
-        self.assertEqual(fin.__version__, "1.4.0")
+        self.assertEqual(fin.__version__, "1.4.1")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = fin.main(["doctor"])
@@ -600,16 +600,69 @@ class RenderTests(unittest.TestCase):
             out = Path(tmp) / "ribbons.png"
             income_sankey.render_chart(spec, out)
             pixels = np.array(Image.open(out).convert("RGBA"))
-            # Space segment node is the blue bar. The ribbon just to its right
-            # should be magenta at 0.42 over #ECECEC, not the old #3B5B8C wash.
-            node = pixels[228, 239, :3].astype(int)
-            self.assertLess(abs(int(node[2]) - 0x8C), 30)
-            self.assertLess(abs(int(node[0]) - 0x3B), 30)
+            # The segment bar matches the revenue bar. The ribbon just to its
+            # right is that color at 0.42 over #ECECEC.
+            segment = tuple(int(v) for v in pixels[228, 239, :3])
+            revenue = tuple(int(v) for v in pixels[320, 399, :3])
+            self.assertEqual(segment, (255, 0, 255))
+            self.assertEqual(revenue, segment)
             ribbon = pixels[220:240, 280:360, :3].astype(int)
             mean = ribbon.mean(axis=(0, 1))
             self.assertGreater(mean[0], 200)
             self.assertGreater(mean[2], 200)
             self.assertLess(mean[1], 170)
+
+    def _bars(self, pixels):
+        segment = tuple(int(v) for v in pixels[228, 239, :3])
+        revenue = tuple(int(v) for v in pixels[320, 399, :3])
+        return segment, revenue
+
+    def test_segment_nodes_match_revenue_color(self):
+        import numpy as np
+        from PIL import Image
+
+        spec = income_sankey.load_spec(EXAMPLE_JSON)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            report = income_sankey.render_chart(spec, tmp / "bare.png")
+            pixels = np.array(Image.open(tmp / "bare.png").convert("RGBA"))
+            segment, revenue = self._bars(pixels)
+            self.assertEqual(report["revenue_color"]["final"], "#14213D")
+            self.assertEqual(report["revenue_color"]["source"], "navy")
+            self.assertEqual(segment, (0x14, 0x21, 0x3D))
+            self.assertEqual(revenue, segment)
+
+            logo = tmp / "blue-logo.png"
+            Image.new("RGBA", (80, 40), (0x00, 0x55, 0xAA, 255)).save(logo)
+            painted = income_sankey.render_chart(spec, tmp / "logo-chart.png", logo=str(logo), logo_width=200)
+            pixels = np.array(Image.open(tmp / "logo-chart.png").convert("RGBA"))
+            segment, revenue = self._bars(pixels)
+            final = income_sankey.parse_hex_color(painted["revenue_color"]["final"])
+            self.assertEqual(painted["revenue_color"]["source"], "logo")
+            self.assertEqual(segment, final)
+            self.assertEqual(revenue, segment)
+
+            accent = np.zeros((40, 200, 4), dtype=np.uint8)
+            accent[:, :160] = (0x17, 0x1D, 0x27, 255)
+            accent[:, 160:] = (0xFF, 0x62, 0x01, 255)
+            accent_path = tmp / "accent.png"
+            Image.fromarray(accent).save(accent_path)
+            accented = income_sankey.render_chart(spec, tmp / "accent-chart.png", logo=str(accent_path), logo_width=200)
+            pixels = np.array(Image.open(tmp / "accent-chart.png").convert("RGBA"))
+            segment, revenue = self._bars(pixels)
+            self.assertEqual(accented["revenue_color"]["main"], "#171D27")
+            self.assertEqual(accented["revenue_color"]["accent"], "#FF6201")
+            final = income_sankey.parse_hex_color(accented["revenue_color"]["final"])
+            self.assertEqual(segment, final)
+            self.assertEqual(revenue, segment)
+
+            overridden = dict(spec)
+            overridden["revenue_color"] = "#112233"
+            income_sankey.render_chart(overridden, tmp / "override.png", logo=str(logo), logo_width=200)
+            pixels = np.array(Image.open(tmp / "override.png").convert("RGBA"))
+            segment, revenue = self._bars(pixels)
+            self.assertEqual(segment, (0x11, 0x22, 0x33))
+            self.assertEqual(revenue, segment)
 
 
 if __name__ == "__main__":

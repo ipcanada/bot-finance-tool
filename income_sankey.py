@@ -50,7 +50,6 @@ REF_REVENUE_PX = 371.6625
 NAVY = "#14213D"
 GREEN = "#2E9E5B"
 RED = "#D9534F"
-SEG = "#3B5B8C"
 BG = "#ECECEC"
 MUTED = "#555555"
 # Revenue may follow a logo. It stays at least this far (CIEDE2000) from the
@@ -1584,7 +1583,7 @@ def _draw_positive(ax, spec, lay, labels, txt, node, ribbon, revenue_color):
     seg_y = revenue_y + rev_h / 2.0 - total / 2.0
     dest = revenue_y
     for item, height, label in zip(spec["segments"], heights, labels["segments"]):
-        node(x0, seg_y, height, SEG)
+        node(x0, seg_y, height, revenue_color)
         ribbon(x0 + nw, seg_y, height, x1, dest, height, revenue_color, REVENUE_RIBBON_ALPHA)
         txt(x0 - 10 * sx, seg_y + max(height, 2.5 * sy) / 2.0, label, _semi(), 11.5, ha="right", color=revenue_color)
         seg_y += height + gap_seg
@@ -1664,7 +1663,7 @@ def _draw_signed(ax, spec, lay, labels, txt, node, ribbon, revenue_color):
     seg_y = revenue_y + rev_h / 2.0 - total / 2.0
     dest = revenue_y
     for item, height, label in zip(spec["segments"], heights, labels["segments"]):
-        node(x0, seg_y, height, SEG if item["value"] >= 0 else RED)
+        node(x0, seg_y, height, revenue_color if item["value"] >= 0 else RED)
         ribbon_color = revenue_color if item["value"] >= 0 else RED
         ribbon(x0 + nw, seg_y, height, x1, dest, height, ribbon_color, REVENUE_RIBBON_ALPHA if item["value"] >= 0 else 0.30)
         txt(

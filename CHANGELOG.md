@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.2 — 2026-12-01
+
+### Added
+
+- Published bot template under `template/`, now at template version v2.1. It includes the share link, a required pre-export check before any PDF, chart, or image, and numeric template version comparison (`v2` < `v2.1` < `v3`).
+
 ## 1.4.1 — 2026-12-01
 
 ### Fixed

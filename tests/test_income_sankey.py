@@ -400,7 +400,7 @@ class RevenueColorTests(unittest.TestCase):
 
 class CommandTests(unittest.TestCase):
     def test_version_and_doctor_report_charting(self):
-        self.assertEqual(fin.__version__, "1.4.1")
+        self.assertEqual(fin.__version__, "1.4.2")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = fin.main(["doctor"])

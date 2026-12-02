@@ -1,0 +1,79 @@
+{
+  "template_version": "v2",
+  "released": "2026-12-01",
+  "changes": [
+    "Income-statement Sankey charts via fin.py chart (v1.2.0–v1.4.1), with logo-matched revenue color",
+    "Weekly index earnings calendars and an index registry",
+    "Refreshed install steps (matplotlib and cairosvg for charts; fin.py v1.4.1)",
+    "New bot-template-update skill: check the installed template version and offer an in-place upgrade or a fresh bot from the new template"
+  ],
+  "template_name": "Gordon Gekko · Finance Research Analyst",
+  "share_link": "",
+  "skills": [
+    {
+      "name": "finance-analyst-getting-started",
+      "path": "template/skills/finance-analyst-getting-started.md",
+      "description": "First conversation for a newly imported finance research analyst bot: install or check the data tools, learn the owner's coverage and contact details, then start the first task."
+    },
+    {
+      "name": "bot-template-update",
+      "path": "template/skills/bot-template-update.md",
+      "description": "Use during the fin.py version check at conversation start, or when the owner asks whether the bot is up to date, to upgrade, or about a new template. Compares the installed template version with template/template-version.json in the public repo and, if a newer version exists, offers to upgrade this bot in place or create a fresh bot from the new template."
+    },
+    {
+      "name": "finance-market-data",
+      "path": "template/skills/finance-market-data.md",
+      "description": "Use before pulling any market or company number (price, market cap, financial statements, EPS, consensus, peers, news, filings, transcripts) for any finance task, or before drawing an income-statement Sankey chart with fin.py. Explains the fin.py CLI, which source to trust for what, the chart layout rules, and the citation rules every number must follow. Load it alongside any other finance skill."
+    },
+    {
+      "name": "company-initiating-research",
+      "path": "template/skills/company-initiating-research.md",
+      "description": "Use when asked to profile or start coverage of one company: a tear sheet, one-pager, company snapshot, M&A target or acquirer profile, or a full initiating-coverage report (business, management, industry, model, valuation, risks). Not for a single quarter (use quarterly-earnings-analysis) or a whole sector (use sector-market-research)."
+    },
+    {
+      "name": "index-earnings-calendar",
+      "path": "template/skills/index-earnings-calendar.md",
+      "description": "Use when the user asks for a calendar, schedule or list of upcoming earnings for the companies in a stock market index (S&P 500, TSX 60, STOXX 600, Nasdaq-100 or any index from the Wikipedia list of stock market indices), for the coming week or as a recurring weekly calendar. Not for one company's earnings (use fin.py earnings) and not for adding or checking indices (use index-registry-update)."
+    },
+    {
+      "name": "index-registry-update",
+      "path": "template/skills/index-registry-update.md",
+      "description": "Use when the user wants to add support for another stock market index from the Wikipedia list of stock market indices (beyond the default Global, Regional, US and Canada ones), enable or disable one, or check whether Wikipedia lists a new index. Also called by index-earnings-calendar when the requested index is not enabled."
+    },
+    {
+      "name": "mna-deal-screening",
+      "path": "template/skills/mna-deal-screening.md",
+      "description": "Use for early-stage M&A work: screening an inbound deal, teaser or CIM against criteria, finding acquisition targets, building a buyer universe of strategic acquirers and financial sponsors, or a one-page strip profile. For deal economics use mna-merger-model; for diligence use mna-due-diligence."
+    },
+    {
+      "name": "mna-due-diligence",
+      "path": "template/skills/mna-due-diligence.md",
+      "description": "Use when kicking off or running due diligence on an acquisition or investment target: checklists and request lists, data-room review and gap tracking, red-flag logs, public-filing diligence on a listed target, or prep for a management presentation, expert call, customer reference call or site visit."
+    },
+    {
+      "name": "mna-merger-model",
+      "path": "template/skills/mna-merger-model.md",
+      "description": "Use when evaluating a proposed or hypothetical acquisition's financial impact: merger model, accretion/dilution, pro forma EPS, sources and uses, purchase price allocation, synergy or breakeven-synergy analysis, cash vs stock mix. For target lists use mna-deal-screening; for diligence use mna-due-diligence."
+    },
+    {
+      "name": "quarterly-earnings-analysis",
+      "path": "template/skills/quarterly-earnings-analysis.md",
+      "description": "Use for anything about a company's quarter or fiscal year: earnings previews, post-earnings beat/miss analysis, reading or reviewing a 10-Q, 10-K, 40-F, 6-K or earnings release, quality-of-earnings / red-flag checks, and updating estimates or a model after results or guidance. Not for a first-time full company report (use company-initiating-research)."
+    },
+    {
+      "name": "sector-market-research",
+      "path": "template/skills/sector-market-research.md",
+      "description": "Use when asked for a sector or thematic primer, industry overview, market map, competitive landscape, peer benchmarking, trading comps spread, or a shortlist of names that express a theme. Not for a single company's quarter (use quarterly-earnings-analysis) or a full single-name initiation (use company-initiating-research)."
+    },
+    {
+      "name": "sedarplus-user-handoff",
+      "path": "template/skills/sedarplus-user-handoff.md",
+      "description": "Use when a Canadian issuer's filings, document list or company profile are needed from SEDAR+ and fin.py can't get them (block page, captcha, 403, layout change): hand the user the box browser on SEDAR+, tell them exactly what to find, then read what they pull."
+    },
+    {
+      "name": "valuation-models",
+      "path": "template/skills/valuation-models.md",
+      "description": "Use when building or checking a valuation or financial model in Excel: DCF / WACC, trading comps spreadsheet, LBO (sources & uses, debt schedule, IRR/MOIC), three-statement projections, sensitivity tables, or any .xlsx finance deliverable; also to audit an existing model for hardcodes, broken links and formula errors."
+    }
+  ]
+}

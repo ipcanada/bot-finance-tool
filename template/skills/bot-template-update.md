@@ -25,6 +25,7 @@ If the file cannot be fetched or is malformed, say the check failed and stop. Do
 
 ## 3. Compare
 
+- Compare versions numerically, part by part after the leading `v` (v2 = v2.0 < v2.1 < v3). Never compare them as plain text.
 - If the installed version matches `template_version`, say so in one line and stop.
 - If the installed version is unknown, say so, show the latest version and its changes, and offer the same choices as below (an in-place upgrade would set the version from the published file).
 - If the published `template_version` is newer, show that version, the `released` date, and the `changes` list. Then ask with a question widget, offering exactly these choices:

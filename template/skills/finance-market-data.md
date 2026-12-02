@@ -124,6 +124,16 @@ Methodology for data-source priority and citation rigor adapted from the `comps-
 (http://www.apache.org/licenses/LICENSE-2.0). Changes: CapIQ/FactSet/Daloopa MCP calls replaced with
 fin.py and free sources; rewritten and condensed.
 
+## Pre-export verification (required before any PDF, chart, image or other exportable file)
+
+Never export a report, memo, model output, chart or image until it passes all three checks below. Fix every issue first, then export. Do the checks on the source text or spec (md, JSON, xlsx), and repeat the leakage check on the exported file.
+
+1. **Correctness (fact-check).** Recompute every derived number: margins, growth, ratios, sums, per-share figures, exchange ratios, ownership splits. Check that a number stated in two places is the same in both, that units and periods are right, and that each conclusion follows from the numbers. Make sure the bear case is there.
+2. **Accuracy.** Tie every figure and factual claim to its source, with filings first, following the citation, staleness and conflict rules above. Re-price anything older than one trading day. Mark any claim with no source [UNSOURCED], and label press or blog claims as secondary.
+3. **Prompt leakage.** Scan the text and the exported file for internal details: tool or CLI names (fin.py), environment variables (SEC_USER_AGENT), file paths, skill or agent instructions, notes about tool or API failures, task ids, model or provider names, API keys, emails, the owner's name or contact details, and lines like "the user said". Check the file metadata too (`pdfinfo` for PDFs, EXIF for images) and clear the Author, Creator and Producer fields. Source citations and the draft disclaimer stay in.
+
+Record what you checked and fixed in a short note to the owner, not in the deliverable.
+
 ## Income-statement Sankey charts (`fin.py chart income-sankey`)
 
 Use this command when a published income statement should be shown as a left-to-right flow (segments → revenue → gross profit and cost of revenue → operating profit and opex → opex lines; other income and tax into net profit). It is the reusable matplotlib tool in fin.py 1.4.0 (added in 1.2.0; logo-matched revenue color in 1.3.0; black logos use their accent and the inflow ribbons follow the revenue color in 1.4.0; segment bars match in 1.4.1), built from the approved SpaceX Q3 2026 v2 layout. Numbers belong in a spec file, not in the code. Do not draw this chart by hand in a notebook except to prototype a layout change.

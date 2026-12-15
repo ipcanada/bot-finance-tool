@@ -57,7 +57,7 @@ class FinExtTests(unittest.TestCase):
             self.assertNotIn("SEC_USER_AGENT", path.read_text(encoding="utf-8"), path.name)
 
     def test_version_and_help_name_the_new_sources(self):
-        self.assertEqual(fin.__version__, "1.5.2")
+        self.assertEqual(fin.__version__, "1.5.3")
         help_text = subprocess.check_output([sys.executable, str(ROOT / "fin.py"), "--help"], text=True)
         self.assertIn("FRED", help_text)
         self.assertIn("Bank of Canada", help_text)
@@ -517,6 +517,93 @@ class Fixes152Tests(unittest.TestCase):
         removed = fin.cache_purge_other_versions()
         self.assertGreaterEqual(removed, 1)
         self.assertFalse((old / "stale.json").exists())
+
+    def test_partial_debt_nulls_net_leverage(self):
+        metrics = fin_ext.credit_metrics({
+            "long_term_debt": None, "current_debt": 10, "maturity_ladder": 100,
+            "ebit": 50, "cash": 20, "interest_expense": 5,
+        }, rate_shock_bps=100, floating_share=0.5, floating_source="override")
+        self.assertTrue(metrics["debt_partial"])
+        self.assertIsNone(metrics["net_leverage"])
+        self.assertIn("debt_partial", metrics["net_leverage_note"])
+        self.assertIsNone(metrics["rate_shocks"])
+
+    def test_interest_prefers_finance_costs_before_cash_interest(self):
+        facts = {
+            "us-gaap": {"InterestPaidNet": {"units": {"USD": [
+                {"val": 1, "start": "2025-09-28", "end": "2026-09-26", "fp": "FY", "form": "10-K", "filed": "2026-11-01"}
+            ]}}},
+            "ifrs-full": {"FinanceCosts": {"units": {"USD": [
+                {"val": 4, "start": "2025-09-28", "end": "2026-09-26", "fp": "FY", "form": "20-F", "filed": "2026-11-01"}
+            ]}}},
+        }
+        row = fin_ext.first_fact_for_end(facts, fin_ext.CREDIT_CONCEPTS["interest_expense"], "2026-09-26", "FY")
+        self.assertEqual(row["concept"], "FinanceCosts")
+        self.assertEqual(row["taxonomy"], "ifrs-full")
+
+    def test_ifrs_bank_deposit_on_40f(self):
+        facts = {"ifrs-full": {"DepositsFromCustomers": {"units": {"CAD": [
+            {"val": 800, "end": "2026-10-31", "form": "40-F", "filed": "2026-12-01"}
+        ]}}}}
+        row = fin_ext.first_fact_for_end(facts, fin.BANK_CONCEPTS["deposits"], "2026-10-31")
+        self.assertEqual(row["val"], 800)
+        self.assertEqual(row["taxonomy"], "ifrs-full")
+
+    def test_40f_bank_lines_fall_back_to_latest_tagged_period(self):
+        facts = {"ifrs-full": {
+            "Assets": {"units": {"CAD": [
+                {"val": 2000, "end": "2025-10-31", "form": "40-F", "filed": "2025-12-01"},
+            ]}},
+            "BalancesOnTermDepositsFromCustomers": {"units": {"CAD": [
+                {"val": 700, "end": "2025-10-31", "form": "40-F", "filed": "2025-12-01"},
+            ]}},
+            "RevenueFromInterest": {"units": {"CAD": [
+                {"val": 40, "start": "2024-11-01", "end": "2025-10-31", "fp": "FY", "form": "40-F", "filed": "2025-12-01"},
+            ]}},
+            "InterestExpense": {"units": {"CAD": [
+                {"val": 25, "start": "2024-11-01", "end": "2025-10-31", "fp": "FY", "form": "40-F", "filed": "2025-12-01"},
+            ]}},
+        }}
+        lines, missing, used, shifted = fin_ext.bank_lines(facts, fin.BANK_CONCEPTS, "2026-10-31")
+        self.assertTrue(shifted)
+        self.assertEqual(used, "2025-10-31")
+        self.assertEqual(lines["total_assets"]["val"], 2000)
+        self.assertEqual(lines["deposits"]["val"], 700)
+        self.assertTrue(lines["deposits"]["partial"])
+        self.assertEqual(lines["net_interest_income"]["val"], 15)
+        self.assertTrue(lines["net_interest_income"]["derived"])
+        self.assertIn("loans", missing)
+        self.assertIn("cet1", missing)
+
+    def test_paragraphs_split_headings_from_body(self):
+        html = (
+            "<h2>Item 1A. Risk Factors</h2>"
+            "<p>Supply of example parts remains concentrated among two vendors and would reduce output for several quarters.</p>"
+            "<p>A second risk about demand stays its own paragraph for the example business and is long enough.</p>"
+        )
+        parts = fin_ext.paragraphs(fin.html_to_text(html))
+        self.assertTrue(any(part.startswith("Item 1A") for part in parts))
+        self.assertTrue(any(part.startswith("Supply of example") for part in parts))
+        self.assertTrue(any(part.startswith("A second risk") for part in parts))
+        self.assertFalse(any("Item 1A" in part and "Supply of example" in part for part in parts))
+
+    def test_consensus_trend_beats_the_previous_scan(self):
+        estimates = {"earnings_estimate": {"Avg. Estimate": {
+            "Current Qtr": 1.2, "Next Qtr": 1.3, "Current Year": 5.0, "Next Year": 5.5,
+        }}, "revenue_estimate": {"Avg. Estimate": {"Current Year": 400.0, "Next Year": 420.0}}}
+        revisions = {"eps_trend": {"Current Qtr": {"current": 1.2, "7daysAgo": 1.1, "30daysAgo": 1.0, "90daysAgo": 0.9}}}
+        moves = fin_ext.consensus_moves(estimates, revisions, {"eps:current_quarter": 2.0}, "2026-12-01T00:00:00+00:00", 3)
+        current_q = next(row for row in moves["lines"] if row["metric"] == "eps" and row["period"] == "current_quarter")
+        self.assertEqual(current_q["baseline_source"], "yahoo_trend_30d")
+        self.assertEqual(current_q["delta_pct"], 20.0)
+        self.assertTrue(current_q["flag"])
+        periods = {(row["metric"], row["period"]) for row in moves["lines"]}
+        self.assertIn(("eps", "next_quarter"), periods)
+        self.assertIn(("eps", "next_year"), periods)
+        self.assertIn(("revenue", "current_year"), periods)
+        with open("fin.py", encoding="utf-8") as handle:
+            body = handle.read().split("def cmd_watchlist", 1)[1][:2500]
+        self.assertIn("13D/13G", body)
 
 
 if __name__ == "__main__":

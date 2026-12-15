@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.5.1 — 2026-12-14
+
+### Fixed
+
+- `watchlist scan` and `filings` filters match both legacy `SC 13D`/`SC 13G` names and the `SCHEDULE 13D`/`SCHEDULE 13G` names EDGAR has used since late 2024, including amendments.
+- `credit` keeps every figure on one period (`--period fy` or `ttm`). A concept missing for that period is null, with a note, and `period_mismatch` lists any line that slipped. Total debt includes commercial paper and short-term borrowings. Leases are separate, with `total_debt_incl_leases`. Cash includes current marketable securities. `--rate-shock` accepts a comma list. `--floating-share` overrides the filing's variable-rate share, or the next-twelve-month maturities when none is tagged. Banks and insurers (SIC 6000-6799, or no EBIT concept) get a note plus deposits, assets, and equity instead of industrial coverage.
+- `filing-diff` skips table-of-contents lines, bounds each section by the next item or note heading, and sets `found: false` with low confidence when the text looks like another section. Each section has `confidence`. `--limit` (default 30) caps the paragraph lists and sets `truncated` with the full counts.
+- `13f` labels values as dollars for filings on or after 2023-01-03 and as thousands before that, and fills the filer name from the EDGAR submission. Issuer mode is labeled Yahoo top holders. The CUSIP search runs only when Yahoo has a CUSIP.
+- `tie` sets `flag` to null and `compared` to false when either side is missing.
+- `macro` reports `yoy_pct` for CPI, core CPI, PCE, and the Bank of Canada CPI, and names `source` on each series. `FXUSDCAD` is fetched as the FRED series `DEXCAUS`.
+- `insider` lists every unparsed accession and why, so the count matches the window. Code F is tax withholding. `rule_10b5_1` comes from `aff10b5One` or a footnote. Form 4 XML is cached on disk.
+- `watchlist` adds `estimate_change` (previous cached scan, or Yahoo revision fields), an `error` on an unknown ticker, and `--filings-cap` with a flag when the cap is hit.
+- Response-cache writes use a temporary file and `os.replace`.
+- Alpha Vantage and Finnhub keys are stripped from `source_url` and redacted in attempt messages.
+
 ## 1.5.0 — 2026-12-14
 
 ### Added

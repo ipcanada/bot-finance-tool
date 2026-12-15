@@ -47,7 +47,7 @@ try:
 except fin.Skip as e:
     assert "sedarplus.ca" in str(e)
 print("offline sedar checks OK", fin.__version__)
-assert fin.__version__ == "1.5.0"
+assert fin.__version__ == "1.5.1"
 PY
 if [ $? -ne 0 ]; then
   echo "offline sedar checks FAIL"
@@ -56,7 +56,7 @@ fi
 python3 - << 'PY'
 import fin, io, json, contextlib, tempfile, os
 from pathlib import Path
-assert fin.__version__ == "1.5.0"
+assert fin.__version__ == "1.5.1"
 assert fin.map_to_yahoo("BRK.B", "")[0] == ["BRK-B"]
 assert fin.map_to_yahoo("BBD.B", ".TO")[0] == ["BBD-B.TO"]
 assert fin.map_to_yahoo("2299955D", ".TO")[0] == []
@@ -96,7 +96,7 @@ if [ $? -ne 0 ]; then
   echo "offline constituent checks FAIL"
   exit 1
 fi
-python3 -m unittest tests.test_income_sankey tests.test_fin_ext
+python3 -m unittest tests.test_income_sankey tests.test_fin_ext tests.test_vendors
 if [ $? -ne 0 ]; then
   echo "unit tests FAIL"
   exit 1

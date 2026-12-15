@@ -35,6 +35,7 @@ class FinExtTests(unittest.TestCase):
         self._cik = fin.resolve_cik
         self._yf = fin.yf_ticker
         self._cache = fin.CACHE
+        self._av_data = fin.av_data
 
     def tearDown(self):
         fin.requests.get = self._get
@@ -42,16 +43,21 @@ class FinExtTests(unittest.TestCase):
         fin.resolve_cik = self._cik
         fin.yf_ticker = self._yf
         fin.CACHE = self._cache
+        fin.av_data = self._av_data
 
     def test_new_files_have_no_contact_or_key(self):
         for path in [ROOT / "fin_ext.py", Path(__file__), *FIX.rglob("*")]:
+            if path.is_dir():
+                continue
             text = path.read_text(encoding="utf-8")
             self.assertIsNone(re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", text), path.name)
         for path in [ROOT / "fin_ext.py", *FIX.rglob("*")]:
+            if path.is_dir():
+                continue
             self.assertNotIn("SEC_USER_AGENT", path.read_text(encoding="utf-8"), path.name)
 
     def test_version_and_help_name_the_new_sources(self):
-        self.assertEqual(fin.__version__, "1.5.0")
+        self.assertEqual(fin.__version__, "1.5.1")
         help_text = subprocess.check_output([sys.executable, str(ROOT / "fin.py"), "--help"], text=True)
         self.assertIn("FRED", help_text)
         self.assertIn("Bank of Canada", help_text)
@@ -318,6 +324,71 @@ class FinExtTests(unittest.TestCase):
         self.assertIsNone(fin_ext.select_period_row([], "latest"))
         self.assertIsNone(fin_ext.series_snapshot([]))
         self.assertEqual(fin_ext.paragraph_diff(None, None)["counts"]["added"], 0)
+
+    def test_schedule_13_names_match_both_generations(self):
+        allowed = fin_ext.expand_form_filter(["SC 13G/A"])
+        self.assertIn("SCHEDULE 13G/A", allowed)
+        flags = fin_ext.flag_watch_row({"price_move_pct": 0, "filings": [{"form": "SCHEDULE 13G/A"}], "form4_count": 0}, 5)
+        self.assertIn("SC 13G", flags)
+        missing = fin_ext.compare_pair(1.0, None, "diluted_eps")
+        self.assertIsNone(missing["flag"])
+        self.assertFalse(missing["compared"])
+
+    def test_credit_does_not_borrow_another_year(self):
+        facts = {"us-gaap": {
+            "InterestExpense": {"units": {"USD": [
+                {"val": 5, "start": "2022-10-01", "end": "2023-09-30", "fp": "FY", "fy": 2023, "form": "10-K", "filed": "2023-11-01"},
+            ]}},
+            "OperatingIncomeLoss": {"units": {"USD": [
+                {"val": 200, "start": "2025-09-28", "end": "2026-09-26", "fp": "FY", "fy": 2026, "form": "10-K", "filed": "2026-11-03"},
+            ]}},
+        }}
+        end = fin_ext.latest_fy_end(facts)
+        self.assertEqual(end, "2026-09-26")
+        self.assertIsNone(fin_ext.first_fact_for_end(facts, fin_ext.CREDIT_CONCEPTS["interest_expense"], end, "FY"))
+        self.assertEqual(fin_ext.first_fact_for_end(facts, fin_ext.CREDIT_CONCEPTS["ebit"], end, "FY")["val"], 200)
+        self.assertEqual(fin_ext.period_mismatch({"interest": {"end": "2023-09-30"}}, end), ["interest"])
+
+    def test_sections_do_not_overlap_and_reject_a_sales_table(self):
+        text = "\n".join([
+            "Item 1A. Risk Factors .... 4",
+            "Item 7. Management's Discussion .... 12",
+            "Item 1A. Risk Factors",
+            "The example business faces supply concentration and a demand shock that could reduce results for several quarters.",
+            "Item 7. Management's Discussion and Analysis",
+            "Revenue rose because example volume increased across both regions during the fiscal year.",
+            "Item 8. Financial Statements",
+            "Note 1. Summary of Significant Accounting Policies",
+            "Revenue is recognized when control of the example product transfers to the customer.",
+            "Note 2. Segment Information",
+            "The company has two reportable segments, North and South, based on how resources are allocated.",
+        ])
+        sections = fin_ext.extract_sections(text, "10-K")
+        self.assertTrue(sections["risk"]["found"])
+        self.assertIn("supply concentration", sections["risk"]["text"])
+        self.assertTrue(sections["mdna"]["found"])
+        self.assertNotIn("supply concentration", sections["mdna"]["text"])
+        self.assertTrue(sections["policies"]["found"])
+        self.assertIn("recognized when control", sections["policies"]["text"])
+        self.assertTrue(sections["segments"]["found"])
+        sales = "Summary of Significant Accounting Policies\n" + "Net sales 100 200 300 " * 30
+        rejected = fin_ext.extract_sections(sales, "10-K")["policies"]
+        self.assertFalse(rejected["found"])
+        self.assertEqual(rejected["confidence"], "low")
+
+    def test_diff_reports_truncation_and_13f_units(self):
+        old = "\n\n".join(f"Paragraph {i} describes the example business in enough words to be kept." for i in range(4))
+        new = "\n\n".join(f"Paragraph {i} describes a changed example business in enough words to be kept." for i in range(4))
+        diff = fin_ext.paragraph_diff(old, new, limit=1)
+        self.assertTrue(diff["truncated"])
+        self.assertEqual(diff["limit"], 1)
+        self.assertGreater(diff["counts"]["changed"], 1)
+        dollars = fin_ext.parse_13f_infotable(_load("infotable_current.xml"), "2026-02-14")
+        thousands = fin_ext.parse_13f_infotable(_load("infotable_prior.xml"), "2022-11-14")
+        self.assertIn("value_usd", dollars[0])
+        self.assertEqual(dollars[0]["value_units"], "dollars")
+        self.assertIn("value_usd_thousands", thousands[0])
+        self.assertEqual(fin_ext.estimate_change({"eps": 1}, {"eps": 2}, None)["source"], "cached_scan")
 
 
 if __name__ == "__main__":

@@ -47,7 +47,7 @@ try:
 except fin.Skip as e:
     assert "sedarplus.ca" in str(e)
 print("offline sedar checks OK", fin.__version__)
-assert fin.__version__ == "1.4.2"
+assert fin.__version__ == "1.5.0"
 PY
 if [ $? -ne 0 ]; then
   echo "offline sedar checks FAIL"
@@ -56,7 +56,7 @@ fi
 python3 - << 'PY'
 import fin, io, json, contextlib, tempfile, os
 from pathlib import Path
-assert fin.__version__ == "1.4.2"
+assert fin.__version__ == "1.5.0"
 assert fin.map_to_yahoo("BRK.B", "")[0] == ["BRK-B"]
 assert fin.map_to_yahoo("BBD.B", ".TO")[0] == ["BBD-B.TO"]
 assert fin.map_to_yahoo("2299955D", ".TO")[0] == []
@@ -96,9 +96,9 @@ if [ $? -ne 0 ]; then
   echo "offline constituent checks FAIL"
   exit 1
 fi
-python3 -m unittest tests.test_income_sankey
+python3 -m unittest tests.test_income_sankey tests.test_fin_ext
 if [ $? -ne 0 ]; then
-  echo "income-sankey tests FAIL"
+  echo "unit tests FAIL"
   exit 1
 fi
 python3 fin.py --version
@@ -127,6 +127,18 @@ for s in "${syms[@]}"; do
   run transcripts "$s" --quarter 2026Q3
 done
 run search '"agreement and plan of merger"' --forms 8-K --limit 3
+echo "-- 1.5.0 data commands --"
+run transcripts AAPL --no-cache
+run tie AAPL --period latest --no-cache
+run insider AAPL --days 30 --no-cache
+run 13f AAPL --quarters 1 --limit 5 --no-cache
+run macro --preset curve --no-cache
+run macro --preset ca --no-cache
+run filing-diff AAPL --form 10-Q --section risk --vs prior --no-cache
+run credit AAPL --no-cache
+run credit RY.TO --no-cache
+run watchlist scan AAPL,RY.TO --since 7d --move-pct 5 --no-cache
+run cache stats
 echo "-- SEDAR+ (SKIP if blocked, captcha-gated, or unreachable) --"
 run_sedar sedar CSU.TO --limit 5
 run_sedar sedar DOL.TO --limit 5

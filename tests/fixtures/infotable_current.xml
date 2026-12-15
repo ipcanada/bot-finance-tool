@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<informationTable xmlns="http://www.sec.gov/edgar/document/thirteenf/informationtable">
+  <infoTable>
+    <nameOfIssuer>Example Issuer</nameOfIssuer>
+    <titleOfClass>COM</titleOfClass>
+    <cusip>000000000</cusip>
+    <value>1000</value>
+    <shrsOrPrnAmt><sshPrnamt>100</sshPrnamt><sshPrnamtType>SH</sshPrnamtType></shrsOrPrnAmt>
+  </infoTable>
+  <infoTable>
+    <nameOfIssuer>Second Example</nameOfIssuer>
+    <titleOfClass>COM</titleOfClass>
+    <cusip>000000001</cusip>
+    <value>250</value>
+    <shrsOrPrnAmt><sshPrnamt>25</sshPrnamt><sshPrnamtType>SH</sshPrnamtType></shrsOrPrnAmt>
+  </infoTable>
+</informationTable>

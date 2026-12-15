@@ -1,0 +1,38 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runtime packages
+        run: pip install requests yfinance
+      - name: Offline tests
+        run: python3 -m unittest discover -s tests
+
+  live:
+    # Manual only. Pull requests from forks never reach this job, and a fork
+    # of the repository does not receive these secrets.
+    if: github.event_name == 'workflow_dispatch' && github.event.repository.fork == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runtime packages
+        run: pip install requests yfinance
+      - name: Live vendor tests
+        env:
+          FIN_LIVE_TESTS: "1"
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
+        run: python3 -m unittest tests.test_live_vendors

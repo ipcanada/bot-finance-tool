@@ -38,7 +38,7 @@ except ImportError:  # pragma: no cover
     print(json.dumps({"ok": False, "error": "pip install --user requests yfinance"}))
     sys.exit(2)
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 VERSION = __version__
 AV_KEY = os.environ.get("ALPHAVANTAGE_API_KEY", "").strip()
 FH_KEY = os.environ.get("FINNHUB_API_KEY", "").strip()
@@ -95,13 +95,28 @@ def clean(o):
     return o
 
 
+def redact_secrets(text):
+    """Remove API keys from URLs, headers, and error text before anything is printed."""
+    if text is None:
+        return ""
+    out = str(text)
+    out = re.sub(r"(?i)(apikey|api_key|token|x-finnhub-token)\s*(=|:)\s*[^\s&\"']+", r"\1\2REDACTED", out)
+    for secret in (AV_KEY, FH_KEY):
+        if secret and len(secret) >= 6:
+            out = out.replace(secret, "REDACTED")
+    return out
+
+
 def http_json(url, params=None, headers=None):
     r = requests.get(url, params=params, headers=headers or {}, timeout=TIMEOUT)
     if r.status_code in (401, 403):
-        raise Skip(f"HTTP {r.status_code} (key invalid or endpoint not on this plan): {r.text[:160]}")
+        raise Skip(redact_secrets(f"HTTP {r.status_code} (key invalid or endpoint not on this plan): {r.text[:160]}"))
     if r.status_code == 429:
         raise Skip("HTTP 429 rate limited")
-    r.raise_for_status()
+    try:
+        r.raise_for_status()
+    except requests.HTTPError as exc:
+        raise Skip(redact_secrets(str(exc))[:240]) from None
     return r.json()
 
 
@@ -153,7 +168,7 @@ def av(function, **params):
     r.raise_for_status()
     if "csv" in r.headers.get("content-type", "") or not r.text.lstrip().startswith(("{", "[")):
         if re.search(r"Information|demo|Thank you for using|premium|rate limit", r.text[:600], re.I) and r.text.count(",") < 6:
-            raise Skip(f"Alpha Vantage: {r.text[:200]}")
+            raise Skip(redact_secrets(f"Alpha Vantage: {r.text[:200]}"))
         lines = [l for l in r.text.splitlines() if l.strip()]
         if len(lines) < 2:
             raise Empty("empty CSV")
@@ -162,7 +177,7 @@ def av(function, **params):
     j = r.json()
     for k in ("Information", "Note", "Error Message"):
         if k in j and len(j) <= 2:
-            raise Skip(f"Alpha Vantage: {j[k][:200]}")
+            raise Skip(redact_secrets(f"Alpha Vantage: {j[k][:200]}"))
     if not j:
         raise Empty("empty response")
     safe = {k: v for k, v in p.items() if k != "apikey"}
@@ -183,7 +198,7 @@ def fh(path, **params):
         raise Skip("FINNHUB_API_KEY not set")
     j = http_json(f"https://finnhub.io/api/v1/{path}", params={**params, "token": FH_KEY})
     if isinstance(j, dict) and j.get("error"):
-        raise Skip(f"Finnhub: {j['error']}")
+        raise Skip(redact_secrets(f"Finnhub: {j['error']}"))
     if j in ({}, [], None):
         raise Empty("empty response")
     return j, f"https://finnhub.io/api/v1/{path}?" + "&".join(f"{k}={v}" for k, v in params.items())
@@ -495,11 +510,11 @@ class Runner:
                 self.out["attempts"].append({"source": name, "status": "ok", "ms": int((time.time() - t0) * 1000)})
                 return True
             except Skip as e:
-                self.out["attempts"].append({"source": name, "status": "skipped", "message": str(e)})
+                self.out["attempts"].append({"source": name, "status": "skipped", "message": redact_secrets(str(e))[:240]})
             except Empty as e:
-                self.out["attempts"].append({"source": name, "status": "empty", "message": str(e)})
+                self.out["attempts"].append({"source": name, "status": "empty", "message": redact_secrets(str(e))[:240]})
             except Exception as e:  # never crash: record and move on
-                self.out["attempts"].append({"source": name, "status": "error", "message": f"{type(e).__name__}: {str(e)[:200]}"})
+                self.out["attempts"].append({"source": name, "status": "error", "message": redact_secrets(f"{type(e).__name__}: {e}")[:240]})
         return False
 
     def emit(self, max_chars=None):
@@ -560,7 +575,9 @@ def cache_write(identity, out):
     path = _cache_file(identity)
     path.parent.mkdir(parents=True, exist_ok=True)
     body = {k: v for k, v in out.items() if k != "cache"}
-    path.write_text(json.dumps(body, default=str))
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(body, default=str))
+    os.replace(tmp, path)
 
 
 def cache_stats():
@@ -966,7 +983,8 @@ def _collect(rec, forms, rows, cik, limit):
         if len(rows) >= limit:
             return
         f = rec["form"][i]
-        if forms and f.upper() not in forms:
+        allowed = fin_ext.expand_form_filter(forms)
+        if allowed and f.upper() not in allowed:
             continue
         accn, doc = rec["accessionNumber"][i], rec["primaryDocument"][i]
         rows.append({"form": f, "filed": rec["filingDate"][i], "period": rec["reportDate"][i], "accession": accn,
@@ -2753,11 +2771,11 @@ def cmd_earnings_calendar(a, R):
             })
             R.out["source_url"] = url
         except Skip as e:
-            R.out["attempts"].append({"source": "finnhub", "status": "skipped", "message": str(e)})
+            R.out["attempts"].append({"source": "finnhub", "status": "skipped", "message": redact_secrets(str(e))[:240]})
         except Empty as e:
-            R.out["attempts"].append({"source": "finnhub", "status": "empty", "message": str(e)})
+            R.out["attempts"].append({"source": "finnhub", "status": "empty", "message": redact_secrets(str(e))[:240]})
         except Exception as e:
-            R.out["attempts"].append({"source": "finnhub", "status": "error", "message": f"{type(e).__name__}: {str(e)[:200]}"})
+            R.out["attempts"].append({"source": "finnhub", "status": "error", "message": redact_secrets(f"{type(e).__name__}: {e}")[:240]})
     else:
         R.out["attempts"].append({"source": "finnhub", "status": "skipped", "message": "FINNHUB_API_KEY not set"})
 
@@ -3096,39 +3114,55 @@ def cmd_tie(a, R):
     R.out["notes"].append("Filing figures win when the absolute gap is over 2%. Yahoo statements are normalized and can use a period end a few days away.")
 
 
+def _cached_form4_xml(cik, accn, no_cache):
+    path = CACHE / "edgar-xml" / f"{accn}.xml"
+    if path.exists() and not no_cache:
+        return path.read_text(), None, str(path)
+    xml, _names, link = _xml_in_filing(cik, accn, _pick_form4_xml)
+    if xml:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+        tmp.write_text(xml)
+        os.replace(tmp, path)
+    return xml, _names, link
+
+
 def cmd_insider(a, R):
     def edgar():
         cik, name, _sub, rows, url = _listed(a.symbol, R.out["notes"], ["4", "4/A"], 80)
         cutoff = (dt.date.today() - dt.timedelta(days=a.days)).isoformat()
         rows = [r for r in rows if (r.get("filed") or "") >= cutoff]
         parsed = []
-        skipped = 0
-        for row in rows[:25]:
-            xml, _names, link = _xml_in_filing(cik, row["accession"], _pick_form4_xml)
+        unparsed = []
+        cap = 25
+        for row in rows[:cap]:
+            xml, _names, link = _cached_form4_xml(cik, row["accession"], getattr(a, "no_cache", False))
             if not xml:
-                skipped += 1
+                unparsed.append({"accession": row["accession"], "filed": row["filed"], "reason": "no Form 4 XML in the filing index"})
                 continue
             try:
                 body = fin_ext.parse_form4(xml)
-            except Exception:
-                skipped += 1
+            except Exception as exc:
+                unparsed.append({"accession": row["accession"], "filed": row["filed"], "reason": f"XML parse failed: {type(exc).__name__}"})
                 continue
             for txn in body["transactions"]:
                 txn["accession"] = row["accession"]
                 txn["filed"] = row["filed"]
                 txn["link"] = row["url"]
             parsed.append({**body, "filed": row["filed"], "accession": row["accession"], "link": link or row["url"]})
+        for row in rows[cap:]:
+            unparsed.append({"accession": row["accession"], "filed": row["filed"], "reason": "not fetched; past the 25 filing parse cap"})
         flat = [t for p in parsed for t in p["transactions"]]
         if not parsed and not rows:
             raise Empty(f"no Form 4 in the last {a.days} days")
         return {
             "entity": name, "cik": cik, "days": a.days,
             "filings": parsed, "transactions": flat, "summary": fin_ext.summarize_insider(flat),
-            "filings_in_window": len(rows), "unparsed": skipped,
+            "filings_in_window": len(rows), "unparsed": unparsed, "unparsed_count": len(unparsed),
         }, url
 
     R.try_sources([("sec_edgar", edgar)])
-    R.out["notes"].append("Open-market codes are P (purchase) and S (sale). A and G are grants. M and X are exercises. Counts and dollars in the summary keep those groups apart.")
+    R.out["notes"].append("Open-market codes are P and S. A and G are grants. M and X are exercises. F is tax withholding and is counted separately. rule_10b5_1 is true when aff10b5One or a footnote says 10b5-1. filings_in_window equals parsed filings plus unparsed accessions.")
 
 
 def _pick_form4_xml(names):
@@ -3167,7 +3201,7 @@ def cmd_13f(a, R):
                 holdings = []
                 if xml:
                     try:
-                        holdings = fin_ext.parse_13f_infotable(xml)
+                        holdings = fin_ext.parse_13f_infotable(xml, row.get("filed"))
                     except Exception:
                         R.out["notes"].append(f"Could not parse the information table in {row['accession']}.")
                 tables.append({**row, "link": link or row["url"], "holdings": holdings[: a.limit]})
@@ -3175,8 +3209,9 @@ def cmd_13f(a, R):
                 raise Empty("no 13F-HR filings")
             current = tables[0]["holdings"]
             prior = tables[1]["holdings"] if len(tables) > 1 else []
+            filer_name = (sub or {}).get("name") or entity or name
             return {
-                "filer": entity or name, "cik": cik, "quarters": a.quarters,
+                "filer": filer_name, "cik": cik, "quarters": a.quarters,
                 "filings": [{k: t[k] for k in ("form", "filed", "period", "accession", "link")} for t in tables[: a.quarters]],
                 "top_positions": fin_ext.holdings_changes(current, prior)[: a.limit],
             }, url
@@ -3201,22 +3236,33 @@ def cmd_13f(a, R):
             except Exception:
                 cusip = None
             out["cusip"] = cusip
+            out["holder_source"] = "yahoo_top_holders"
             mentions = []
             if cusip:
                 try:
                     mentions = _cusip_13f_mentions(cusip, a.limit)
+                    if not mentions:
+                        R.out["notes"].append(f"CUSIP {cusip} returned no recent 13F-HR full-text hits.")
                 except Skip as exc:
                     R.out["notes"].append(str(exc))
+            else:
+                R.out["notes"].append("No CUSIP on the Yahoo profile, so the EDGAR 13F mention search was not run.")
             out["edgar_cusip_mentions"] = mentions
             if not out["holders"] and not mentions:
                 raise Empty("no holder data")
             return out, y_url(a.symbol, "holders")
-        R.try_sources([("yahoo", yahoo)])
-    R.out["notes"].append(
-        "13F-HR is filed by the manager, not the issuer, and can lag the quarter end by 45 days. "
-        "Smaller positions, some options, and confidential treatment are omitted. "
-        "An issuer lookup uses existing holder data and, when a CUSIP is known, EDGAR full-text mentions. It does not crawl every filer."
-    )
+        R.try_sources([("yahoo_holders", yahoo)])
+    if a.filer:
+        R.out["notes"].append(
+            "13F-HR is filed by the manager, not the issuer, and can lag the quarter end by 45 days. "
+            "Values are whole dollars for filings on or after 2023-01-03 and thousands of dollars before that. "
+            "Smaller positions, some options, and confidential treatment are omitted."
+        )
+    else:
+        R.out["notes"].append(
+            "Issuer mode is Yahoo's top institutional and mutual-fund holders, not an aggregation of 13F filings. "
+            "13F-HR lags the quarter by up to 45 days and this command does not crawl every filer."
+        )
 
 
 def _cusip_13f_mentions(cusip, limit):
@@ -3255,6 +3301,10 @@ def cmd_macro(a, R):
             if not sid:
                 continue
             kind = "boc" if re.fullmatch(r"V\d+", sid) or "." in sid else "fred"
+            if sid.upper() in fin_ext.FRED_ALIASES:
+                R.out["notes"].append(f"{sid} is not a FRED id; using {fin_ext.FRED_ALIASES[sid.upper()]}.")
+                sid = fin_ext.FRED_ALIASES[sid.upper()]
+                kind = "fred"
             wanted.append((kind, sid, sid))
         preset = preset or "custom"
     elif preset == "ca":
@@ -3273,11 +3323,13 @@ def cmd_macro(a, R):
             except Skip as exc:
                 R.out["notes"].append(f"{sid}: {exc}")
                 continue
-            snap = fin_ext.series_snapshot(rows, cpi=sid in fin_ext.CPI_IDS or label == "cpi")
+            index = sid in fin_ext.INDEX_IDS or label == "cpi"
+            snap = fin_ext.series_snapshot(rows, index=index)
             if not snap:
                 R.out["notes"].append(f"{sid}: no observations")
                 continue
-            snaps[label] = {"id": sid, "vendor": kind, **snap}
+            source_name = "fred" if kind == "fred" else "bank_of_canada"
+            snaps[label] = {"id": sid, "source": source_name, "vendor": kind, **snap}
             urls.append(url)
         if not snaps:
             raise Empty("no macro series returned")
@@ -3290,7 +3342,15 @@ def cmd_macro(a, R):
         return {"preset": preset, "series": snaps, "yield_curve_slope": slope}, (urls[0] if urls else None)
 
     R.try_sources([("fred" if preset != "ca" else "bank_of_canada", pull)])
-    R.out["notes"].append("FRED and Bank of Canada series are public and need no key. Yield changes are level differences. CPI changes are percent. The slope is the 10-year yield minus the 2-year yield.")
+    if R.out.get("ok"):
+        sources = {(row.get("source")) for row in (R.out["data"].get("series") or {}).values()}
+        if sources == {"fred"}:
+            R.out["source"] = "fred"
+        elif sources == {"bank_of_canada"}:
+            R.out["source"] = "bank_of_canada"
+        elif sources:
+            R.out["source"] = "multiple"
+    R.out["notes"].append("FRED and Bank of Canada series are public and need no key. Yield changes are level differences. CPI, core CPI, and the Bank of Canada CPI report the index in value and the percent change in yoy_pct. Each series names its source. The slope is the 10-year yield minus the 2-year yield.")
 
 
 def _comparable_filing(rows, vs):
@@ -3322,19 +3382,29 @@ def cmd_filing_diff(a, R):
         current, other = _comparable_filing(rows, a.vs)
         if not current or not other:
             raise Empty(f"need two {form} filings for --vs {a.vs}")
-        sections = [a.section] if a.section != "all" else ["risk", "mdna", "policies", "segments"]
+        wanted = [a.section] if a.section != "all" else ["risk", "mdna", "policies", "segments"]
         left_doc, left_text, left_url, _ln = _filing_text(cik, other["accession"], other.get("primary_document"))
         right_doc, right_text, right_url, _rn = _filing_text(cik, current["accession"], current.get("primary_document"))
+        left_sections = fin_ext.extract_sections(left_text, form)
+        right_sections = fin_ext.extract_sections(right_text, form)
         diffs = {}
-        for section in sections:
-            old = fin_ext.extract_section(left_text, section)
-            new = fin_ext.extract_section(right_text, section)
-            if old is None or new is None:
-                missing = [side for side, text in (("prior", old), ("current", new)) if text is None]
-                R.out["notes"].append(f"Section {section} was not found in {', '.join(missing)}.")
-                diffs[section] = {"found": False}
+        limit = a.limit if getattr(a, "limit", None) else 30
+        for section in wanted:
+            old = left_sections.get(section) or {}
+            new = right_sections.get(section) or {}
+            if not old.get("found") or not new.get("found"):
+                missing = [side for side, info in (("prior", old), ("current", new)) if not info.get("found")]
+                reason = "; ".join(bit for bit in (old.get("reason"), new.get("reason")) if bit)
+                R.out["notes"].append(f"Section {section} was not found in {', '.join(missing)}" + (f" ({reason})" if reason else "") + ".")
+                diffs[section] = {
+                    "found": False,
+                    "confidence": "low" if (old.get("confidence") == "low" or new.get("confidence") == "low") else (old.get("confidence") or new.get("confidence") or "low"),
+                    "reason": reason or "heading not found",
+                }
                 continue
-            diffs[section] = {"found": True, **fin_ext.paragraph_diff(old, new)}
+            diff = fin_ext.paragraph_diff(old.get("text"), new.get("text"), limit)
+            confidence = "high" if old.get("confidence") == "high" and new.get("confidence") == "high" else "medium"
+            diffs[section] = {"found": True, "confidence": confidence, **diff}
         return {
             "entity": name, "cik": cik, "form": form, "vs": a.vs,
             "current": {**current, "document": right_doc, "document_url": right_url},
@@ -3343,65 +3413,150 @@ def cmd_filing_diff(a, R):
         }, url
 
     R.try_sources([("sec_edgar", edgar)])
-    R.out["notes"].append("Section cuts are heuristic (heading text, then the next Item heading). Similarity is a paragraph ratio from 0 to 1. Changed means the best match is between 0.55 and 0.98.")
+    R.out["notes"].append("Sections start at an Item heading or a note heading and stop at the next one. Table-of-contents lines are skipped. found is false when the text looks like a different section. Similarity is a paragraph ratio from 0 to 1. truncated is true when a list is longer than --limit.")
 
 
-def _fact_value(facts, names, picker, cik):
-    for name in names:
-        rows = fin_ext.concept_rows(facts, [name])
-        row = picker(rows)
-        if row and row.get("val") is not None:
-            fin_ext.attach_filing_links(cik, [row])
-            return row
-    return None
+BANK_CONCEPTS = {
+    "deposits": ["Deposits"],
+    "total_assets": ["Assets"],
+    "equity": ["StockholdersEquity", "Equity", "EquityAttributableToOwnersOfParent"],
+}
+DURATION_CREDIT = {"interest_expense", "ebit", "da", "ocf", "capex"}
 
 
 def cmd_credit(a, R):
     def edgar():
         cik, facts_doc, url = _companyfacts(a.symbol, R.out["notes"])
         facts = facts_doc.get("facts") or {}
+        period = (getattr(a, "period", None) or "fy").lower()
+        if period in {"latest", "annual"}:
+            period = "fy"
+        sic = None
+        try:
+            _cik, _name, sub, _surl = _submissions(a.symbol, R.out["notes"])
+            sic = (sub or {}).get("sic")
+        except (Skip, Empty):
+            sic = None
+        if period == "ttm":
+            ends = fin_ext.ttm_quarter_ends(facts)
+            anchor = ends[0] if ends else None
+            if len(ends) < 4:
+                raise Empty("need four single-quarter facts for --period ttm")
+        else:
+            period = "fy"
+            ends = []
+            anchor = fin_ext.latest_fy_end(facts)
+            if not anchor:
+                raise Empty("no fiscal-year facts")
         picked = {}
+        missing = []
         for key, names in fin_ext.CREDIT_CONCEPTS.items():
-            picker = fin_ext.latest_annual if key in {"interest_expense", "ebit", "da", "ocf", "capex"} else fin_ext.latest_instant
-            picked[key] = _fact_value(facts, names, picker, cik)
+            if period == "ttm" and key in DURATION_CREDIT:
+                row = fin_ext.sum_facts_for_ends(facts, names, ends)
+            else:
+                hint = "FY" if period == "fy" and key in DURATION_CREDIT else None
+                row = fin_ext.first_fact_for_end(facts, names, anchor, hint)
+            if row:
+                fin_ext.attach_filing_links(cik, [row] if row.get("accn") else [])
+            else:
+                missing.append(key)
+            picked[key] = row
         maturities = {}
         for label, concept in fin_ext.MATURITY_CONCEPTS:
-            if label == "thereafter_alt":
-                continue
             names = [concept]
             if label == "thereafter":
                 names.append("LongTermDebtMaturitiesRepaymentsOfPrincipalThereafter")
-            maturities[label] = _fact_value(facts, names, fin_ext.latest_annual, cik)
+            row = fin_ext.sum_facts_for_ends(facts, names, ends) if period == "ttm" else fin_ext.first_fact_for_end(facts, names, anchor, "FY")
+            if row and row.get("accn"):
+                fin_ext.attach_filing_links(cik, [row])
+            elif not row:
+                missing.append("maturity_" + label)
+            maturities[label] = row
+        if missing:
+            R.out["notes"].append("Missing for " + (anchor or "the period") + ", left null (not taken from another year): " + ", ".join(missing) + ".")
         values = {key: None if row is None else row.get("val") for key, row in picked.items()}
-        values["maturity_next_12_months"] = None if maturities["next_12_months"] is None else maturities["next_12_months"].get("val")
-        metrics = fin_ext.credit_metrics(values, a.rate_shock)
+        values["maturity_next_12_months"] = None if maturities.get("next_12_months") is None else maturities["next_12_months"].get("val")
+        share = getattr(a, "floating_share", None)
+        share_source = "the --floating-share value" if share is not None else None
+        if share is None:
+            tagged, concept = fin_ext.variable_rate_share(facts, anchor)
+            if tagged is not None:
+                share = tagged
+                share_source = f"filing concept {concept}"
+        metrics = fin_ext.credit_metrics(values, getattr(a, "rate_shock", None), floating_share=share, floating_source=share_source)
+        mismatched = fin_ext.period_mismatch({**picked, **maturities}, anchor)
         if metrics.get("rate_shock_assumption"):
             R.out["notes"].append(metrics["rate_shock_assumption"])
+        bank = fin_ext.financial_issuer(sic, picked.get("ebit") is None)
+        basics = {}
+        if bank:
+            for key, names in BANK_CONCEPTS.items():
+                basics[key] = fin_ext.first_fact_for_end(facts, names, anchor, None)
+            R.out["notes"].append(
+                "Financial issuer"
+                + (f" (SIC {sic})" if sic else " (no EBIT concept for this period)")
+                + ". Interest coverage, EBITDA, and net leverage are not meaningful for a bank or insurer. "
+                "Deposits, total assets, and equity are included when that period tags them."
+            )
         return {
-            "entity": facts_doc.get("entityName"), "cik": cik,
-            "lines": {key: row for key, row in picked.items()},
+            "entity": facts_doc.get("entityName"), "cik": cik, "sic": sic,
+            "period": period, "period_end": anchor, "quarter_ends": ends or None,
+            "financial_issuer": bank,
+            "lines": picked,
             "maturities": maturities,
+            "bank": basics or None,
             "metrics": metrics,
+            "period_mismatch": mismatched,
         }, url
 
     R.try_sources([("sec_edgar", edgar)])
-    R.out["notes"].append("Debt and cash are the latest balance-sheet instant. Income and cash-flow lines prefer the latest fiscal year. EBITDA is EBIT plus depreciation and amortization. FCF is operating cash flow minus the absolute value of capex. Net leverage is (total debt - cash and short-term investments) / EBITDA.")
+    if not any("Financial issuer" in note for note in R.out["notes"]):
+        R.out["notes"].append("Every figure is for the same period end. A missing concept stays null instead of using another year. Total debt includes commercial paper and short-term borrowings. Leases are separate. Cash includes current marketable securities. Net leverage uses that debt and cash, not leases. EBITDA is EBIT plus depreciation and amortization. FCF is operating cash flow minus the absolute value of capex.")
+    if R.out.get("ok") and R.out["data"].get("period_mismatch"):
+        R.out["notes"].append("period_mismatch: " + ", ".join(R.out["data"]["period_mismatch"]))
+
+
+def _frame_json(frame):
+    if frame is None or getattr(frame, "empty", True):
+        return None
+    try:
+        return json.loads(frame.head(4).to_json(date_format="iso"))
+    except Exception:
+        return None
 
 
 def _watch_estimates(ticker):
     out = {}
-    for attr in ("earnings_estimate", "revenue_estimate"):
+    revisions = None
+    for attr in ("earnings_estimate", "revenue_estimate", "eps_trend", "eps_revisions"):
         try:
-            frame = getattr(ticker, attr)
+            payload = _frame_json(getattr(ticker, attr))
         except Exception:
             continue
-        if frame is None or getattr(frame, "empty", True):
+        if not payload:
             continue
+        if attr in {"eps_trend", "eps_revisions"}:
+            revisions = revisions or {}
+            revisions[attr] = payload
+        else:
+            out[attr] = payload
+    return out or None, revisions
+
+
+def _watch_estimate_change(symbol, current, revisions, no_cache):
+    path = CACHE / "watchlist" / f"{symbol.upper()}.json"
+    prior = None
+    if path.exists() and not no_cache:
         try:
-            out[attr] = json.loads(frame.head(4).to_json(date_format="iso"))
-        except Exception:
-            continue
-    return out or None
+            prior = json.loads(path.read_text()).get("estimates")
+        except (OSError, json.JSONDecodeError):
+            prior = None
+    if current is not None and not no_cache:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"estimates": current}))
+        os.replace(tmp, path)
+    return fin_ext.estimate_change(current, prior, revisions)
 
 
 def _watch_earnings_date(ticker):
@@ -3420,8 +3575,9 @@ def _watch_earnings_date(ticker):
     return min(upcoming) if upcoming else None
 
 
-def _watch_one(symbol, since, move_pct, notes):
-    row = {"symbol": symbol, "price_move_pct": None, "filings": [], "form4_count": 0, "estimates": None, "next_earnings": None, "flags": []}
+def _watch_one(symbol, since, move_pct, notes, filings_cap=60, no_cache=False):
+    row = {"symbol": symbol, "price_move_pct": None, "filings": [], "form4_count": 0, "estimates": None, "estimate_change": None, "next_earnings": None, "flags": [], "error": None, "filings_capped": False}
+    price_error = None
     try:
         t = yf_ticker(symbol)
         hist = t.history(start=since.isoformat(), auto_adjust=True)
@@ -3430,20 +3586,34 @@ def _watch_one(symbol, since, move_pct, notes):
             for idx, rec in hist.iterrows():
                 day = idx.date().isoformat() if hasattr(idx, "date") else str(idx)[:10]
                 closes.append((day, float(rec["Close"])))
+        if not closes:
+            price_error = "no prices"
         row["price_move_pct"] = fin_ext.price_move(closes)
         row["price_window"] = {"from": closes[0][0], "to": closes[-1][0]} if closes else None
-        row["estimates"] = _watch_estimates(t)
+        estimates, revisions = _watch_estimates(t)
+        row["estimates"] = estimates
+        row["estimate_change"] = _watch_estimate_change(symbol, estimates, revisions, no_cache)
         row["next_earnings"] = _watch_earnings_date(t)
     except Exception as exc:
-        notes.append(f"{symbol} prices: {type(exc).__name__}")
+        price_error = f"{type(exc).__name__}: {exc}"
+        notes.append(f"{symbol} prices: {price_error}")
+    filing_error = None
+    forms = ["8-K", "8-K/A", "10-Q", "10-K", "10-K/A", "SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A", "SCHEDULE 13D", "SCHEDULE 13D/A", "SCHEDULE 13G", "SCHEDULE 13G/A", "4", "4/A"]
     try:
-        _cik, _name, _sub, filings, _url = _listed(symbol, notes, ["8-K", "8-K/A", "10-Q", "10-K", "SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A", "4", "4/A"], 60)
+        _cik, _name, _sub, filings, _url = _listed(symbol, notes, forms, filings_cap)
+        oldest = (filings[-1].get("filed") if filings else "") or ""
+        row["filings_capped"] = len(filings) >= filings_cap and oldest >= since.isoformat()
         fresh = [f for f in filings if (f.get("filed") or "") >= since.isoformat()]
-        row["form4_count"] = sum(1 for f in fresh if str(f.get("form")).startswith("4"))
+        row["form4_count"] = sum(1 for f in fresh if str(f.get("form")).split("/")[0] in {"4", "4/A"} or str(f.get("form")).startswith("4"))
         row["filings"] = [{k: f.get(k) for k in ("form", "filed", "accession", "items", "url")} for f in fresh if not str(f.get("form")).startswith("4")]
     except (Skip, Empty) as exc:
+        filing_error = str(exc)
         notes.append(f"{symbol} filings: {exc}")
-    row["flags"] = fin_ext.flag_watch_row(row, move_pct)
+    if row["price_move_pct"] is None and not row["filings"] and not row["form4_count"]:
+        row["error"] = filing_error or price_error or "unknown ticker"
+    if row["filings_capped"]:
+        row["flags"].append(f"filings cap {filings_cap} hit")
+    row["flags"].extend(fin_ext.flag_watch_row(row, move_pct))
     return row
 
 
@@ -3462,12 +3632,13 @@ def cmd_watchlist(a, R):
         R.out["notes"].append(str(exc))
         return
     since = dt.date.today() - dt.timedelta(days=days)
-    rows = [_watch_one(sym, since, a.move_pct, R.out["notes"]) for sym in symbols]
+    cap = getattr(a, "filings_cap", None) or 60
+    rows = [_watch_one(sym, since, a.move_pct, R.out["notes"], cap, getattr(a, "no_cache", False)) for sym in symbols]
     flagged = [{"symbol": row["symbol"], "flags": row["flags"]} for row in rows if row["flags"]]
     ok = any(row["price_move_pct"] is not None or row["filings"] or row["form4_count"] for row in rows)
     R.out.update(ok=ok, source="yahoo+sec_edgar", source_url=None, retrieved_at_utc=now_utc(),
-                 data={"since": since.isoformat(), "move_pct": a.move_pct, "rows": rows, "flagged": flagged})
-    R.out["notes"].append("Filings are sequential EDGAR requests. Estimate fields appear only when Yahoo returns them. A flag is a price move at or beyond --move-pct, or a new 8-K, 10-Q, 10-K, SC 13D/G, or Form 4.")
+                 data={"since": since.isoformat(), "move_pct": a.move_pct, "filings_cap": cap, "rows": rows, "flagged": flagged})
+    R.out["notes"].append("Filings are sequential EDGAR requests and include both SC 13D/G and SCHEDULE 13D/G. estimate_change uses the previous cached scan when one exists, otherwise Yahoo revision fields, and names which. An unknown ticker is an error row. A flag is a price move at or beyond --move-pct, a new 8-K, 10-Q, 10-K, or 13D/G, a Form 4, or the filings cap.")
 
 
 def cmd_cache(a, R):
@@ -3573,8 +3744,11 @@ def main(argv=None):
     q.add_argument("--form", default="10-Q", help="10-Q or 10-K")
     q.add_argument("--section", default="all", choices=["risk", "mdna", "policies", "segments", "all"])
     q.add_argument("--vs", default="yoy", choices=["prior", "yoy"], help="immediately prior filing, or the same quarter a year earlier")
-    q = add("credit", cmd_credit, src=False, help="debt, coverage, and cash flow from EDGAR XBRL")
-    q.add_argument("--rate-shock", dest="rate_shock", type=float, help="basis points applied to debt maturing in the next twelve months")
+    q.add_argument("--limit", type=int, default=30, help="max paragraphs kept for added, removed, and changed")
+    q = add("credit", cmd_credit, src=False, help="debt, coverage, and cash flow from EDGAR XBRL for one period")
+    q.add_argument("--period", default="fy", choices=["fy", "ttm", "latest"], help="latest fiscal year (fy, latest) or trailing twelve months")
+    q.add_argument("--rate-shock", dest="rate_shock", help="basis points, or a comma list such as 100,200,300")
+    q.add_argument("--floating-share", dest="floating_share", type=float, help="share of debt that reprices, from 0 to 1")
     q = add("earnings", cmd_earnings, help="EPS history, surprises, next date")
     q.add_argument("--kind", default="all", choices=["history", "surprises", "calendar", "all"]); q.add_argument("--limit", type=int, default=8)
     q = add("estimates", cmd_estimates, help="consensus EPS/revenue, revisions, price targets"); q.add_argument("--limit", type=int, default=8)
@@ -3635,6 +3809,7 @@ def main(argv=None):
     ws.add_argument("--file", help="ticker file, one symbol per line")
     ws.add_argument("--since", default="7d", help="window such as 7d or 2w")
     ws.add_argument("--move-pct", dest="move_pct", type=float, default=5, help="flag absolute moves at least this large")
+    ws.add_argument("--filings-cap", dest="filings_cap", type=int, default=60, help="max EDGAR filings read per ticker; the row is flagged when the cap is hit")
     ws.set_defaults(fn=cmd_watchlist)
     cachep = sp.add_parser("cache", help="response cache under FIN_CACHE_DIR (default ~/.cache/fin-py)")
     cache_sp = cachep.add_subparsers(dest="cache_cmd", required=True)

@@ -27,7 +27,10 @@ CA_PRESET = [
     ("boc", "BD.CDN.10YR.DQ.YLD", "bond_10y"),
     ("boc", "V41690973", "cpi"),
 ]
-CPI_IDS = {"CPIAUCSL", "V41690973"}
+INDEX_IDS = {"CPIAUCSL", "CPILFESL", "PCEPI", "PCEPILFE", "V41690973"}
+CPI_IDS = INDEX_IDS
+FRED_ALIASES = {"FXUSDCAD": "DEXCAUS"}
+VALUE_DOLLARS_SINCE = "2023-01-03"
 OPEN_MARKET = {"P", "S"}
 GRANT_CODES = {"A", "G"}
 EXERCISE_CODES = {"M", "X"}
@@ -48,8 +51,14 @@ TIE_CONCEPTS = {
 }
 CREDIT_CONCEPTS = {
     "long_term_debt": ["LongTermDebtNoncurrent", "LongTermDebt"],
-    "current_debt": ["LongTermDebtCurrent", "DebtCurrent", "ShortTermBorrowings", "CommercialPaper"],
-    "interest_expense": ["InterestExpense"],
+    "current_debt": ["LongTermDebtCurrent", "DebtCurrent"],
+    "interest_expense": ["InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt", "InterestPaidNet", "InterestExpenseBorrowings", "InterestAndDebtExpense"],
+    "commercial_paper": ["CommercialPaper"],
+    "short_term_borrowings": ["ShortTermBorrowings"],
+    "marketable_current": ["MarketableSecuritiesCurrent", "AvailableForSaleSecuritiesCurrent"],
+    "marketable_noncurrent": ["MarketableSecuritiesNoncurrent", "AvailableForSaleSecuritiesNoncurrent", "LongTermInvestments"],
+    "lease_current": ["OperatingLeaseLiabilityCurrent", "FinanceLeaseLiabilityCurrent"],
+    "lease_noncurrent": ["OperatingLeaseLiabilityNoncurrent", "FinanceLeaseLiabilityNoncurrent", "OperatingLeaseLiability", "FinanceLeaseLiability"],
     "ebit": ["OperatingIncomeLoss"],
     "da": ["DepreciationDepletionAndAmortization", "DepreciationAndAmortization"],
     "cash": ["CashAndCashEquivalentsAtCarryingValue"],
@@ -235,6 +244,16 @@ def gap_pct(edgar, other):
 
 
 def compare_pair(edgar, other, line):
+    if edgar is None or other is None:
+        return {
+            "line": line,
+            "edgar": edgar,
+            "yahoo": other,
+            "gap_pct": None,
+            "flag": None,
+            "compared": False,
+            "wins": "edgar" if edgar is not None else None,
+        }
     gap = gap_pct(edgar, other)
     return {
         "line": line,
@@ -242,6 +261,7 @@ def compare_pair(edgar, other, line):
         "yahoo": other,
         "gap_pct": None if gap is None else round(gap, 2),
         "flag": bool(gap is not None and gap > 2),
+        "compared": True,
         "wins": "edgar",
     }
 
@@ -333,6 +353,12 @@ def parse_form4(xml_text):
             if local_tag(node.tag) == "transactionDate":
                 date = _nested(node, "value") or (node.text or "").strip() or date
         value = round(shares * price, 2) if shares is not None and price is not None else None
+        aff = _nested(el, "aff10b5One")
+        footnotes = []
+        for node in el.iter():
+            if local_tag(node.tag) == "footnote" and (node.text or "").strip():
+                footnotes.append(node.text.strip())
+        planned = str(aff or "").strip().lower() in {"1", "true"} or any("10b5-1" in note.lower() for note in footnotes)
         txns.append({
             "kind": "derivative" if tag == "derivativeTransaction" else "non_derivative",
             "date": date,
@@ -345,6 +371,8 @@ def parse_form4(xml_text):
             "open_market": code in OPEN_MARKET,
             "grant": code in GRANT_CODES,
             "exercise": code in EXERCISE_CODES,
+            "tax_withholding": code == "F",
+            "rule_10b5_1": planned,
         })
     return {"insider": owner or "unknown", "role": ", ".join(dict.fromkeys(role_bits)), "transactions": txns}
 
@@ -371,8 +399,8 @@ def _num(text):
 
 
 def summarize_insider(transactions):
-    buys = sells = grants = exercises = 0
-    buy_val = sell_val = 0.0
+    buys = sells = grants = exercises = withholding = planned = 0
+    buy_val = sell_val = withhold_val = 0.0
     for txn in transactions:
         code = txn.get("code")
         value = txn.get("value") or 0.0
@@ -382,10 +410,15 @@ def summarize_insider(transactions):
         elif code == "S":
             sells += 1
             sell_val += value
+        elif code == "F":
+            withholding += 1
+            withhold_val += value
         elif code in GRANT_CODES:
             grants += 1
         elif code in EXERCISE_CODES:
             exercises += 1
+        if txn.get("rule_10b5_1"):
+            planned += 1
     return {
         "open_market_buys": buys,
         "open_market_buy_value": round(buy_val, 2),
@@ -394,11 +427,30 @@ def summarize_insider(transactions):
         "net_open_market_value": round(buy_val - sell_val, 2),
         "grants": grants,
         "exercises": exercises,
+        "tax_withholding": withholding,
+        "tax_withholding_value": round(withhold_val, 2),
+        "rule_10b5_1": planned,
     }
 
 
-def parse_13f_infotable(xml_text):
+def value_units_for_filing(filed):
+    """13F values are dollars for filings on or after 2023-01-03, thousands before that."""
+    if filed and str(filed)[:10] >= VALUE_DOLLARS_SINCE:
+        return "value_usd", "dollars"
+    if filed:
+        return "value_usd_thousands", "thousands"
+    return "value_usd", "dollars_assumed"
+
+
+def _position_value(row):
+    if row.get("value_usd") is not None:
+        return row.get("value_usd")
+    return row.get("value_usd_thousands")
+
+
+def parse_13f_infotable(xml_text, filed=None):
     root = ET.fromstring(xml_text)
+    key, units = value_units_for_filing(filed)
     rows = []
     for el in root.iter():
         if local_tag(el.tag) not in {"infoTable", "infotable"}:
@@ -407,11 +459,12 @@ def parse_13f_infotable(xml_text):
             "name": child_text(el, "nameOfIssuer"),
             "class": child_text(el, "titleOfClass"),
             "cusip": child_text(el, "cusip"),
-            "value_usd_thousands": _num(child_text(el, "value")),
+            key: _num(child_text(el, "value")),
+            "value_units": units,
             "shares": _num(child_text(el, "sshPrnamt")),
             "put_call": child_text(el, "putCall"),
         })
-    rows.sort(key=lambda r: r.get("value_usd_thousands") or 0, reverse=True)
+    rows.sort(key=lambda r: _position_value(r) or 0, reverse=True)
     return rows
 
 
@@ -423,12 +476,16 @@ def holdings_changes(current, prior):
         old = prior_map.get(key)
         old_shares = (old or {}).get("shares") or 0
         new_shares = row.get("shares") or 0
-        changes.append({
+        change = {
             **row,
             "prior_shares": old.get("shares") if old else None,
             "share_change": None if old is None else new_shares - old_shares,
-            "prior_value_usd_thousands": old.get("value_usd_thousands") if old else None,
-        })
+        }
+        if old and old.get("value_usd") is not None:
+            change["prior_value_usd"] = old.get("value_usd")
+        elif old and old.get("value_usd_thousands") is not None:
+            change["prior_value_usd_thousands"] = old.get("value_usd_thousands")
+        changes.append(change)
     return changes
 
 
@@ -468,21 +525,24 @@ def _value_on_or_before(rows, day):
     return chosen
 
 
-def series_snapshot(rows, *, cpi=False):
+def series_snapshot(rows, *, index=False, cpi=False):
+    index = index or cpi
     if not rows:
         return None
     end_date, latest = rows[-1]
     end = dt.date.fromisoformat(end_date)
-    out = {"date": end_date, "value": latest, "changes": {}}
+    out = {"date": end_date, "value": latest, "value_kind": "index" if index else "level", "changes": {}}
     for label, days in (("1m", 30), ("3m", 91), ("12m", 365)):
         prior = _value_on_or_before(rows, end - dt.timedelta(days=days))
         if not prior or prior[1] in (None, 0):
             out["changes"][label] = None
             continue
-        if cpi:
+        if index:
             out["changes"][label] = round((latest / prior[1] - 1) * 100, 2)
         else:
             out["changes"][label] = round(latest - prior[1], 4)
+    if index:
+        out["yoy_pct"] = out["changes"].get("12m")
     return out
 
 
@@ -503,31 +563,152 @@ def normalize_ws(text):
     return text.strip()
 
 
-def extract_section(text, section):
-    """Cut one section out of filing text. Prefer the longest match so a table-of-contents hit loses to the body."""
-    lowered = (text or "").lower()
-    best = None
-    for pat in SECTION_STARTS[section]:
-        for match in re.finditer(pat, lowered, re.S):
-            rest = text[match.start():]
-            nxt = re.search(r"\n\s*item\s+\d+[a-z]?\b", rest[80:], re.I)
-            chunk = rest[:80 + nxt.start()] if nxt else rest[:80000]
-            if best is None or len(chunk) > len(best):
-                best = chunk
-    if not best or len(best.strip()) < 80:
+ITEM_HEAD = re.compile(r"(?im)^[ \t]{0,3}item\s+(\d+[a-z]?)\b[.\):\s\-–—]*([^\n]{0,160})")
+NOTE_HEAD = re.compile(
+    r"(?im)^[ \t]{0,3}(?:note\s+\d+\b|item\s+\d+[a-z]?\b|segment information|reportable segments?|(?:summary of )?significant accounting policies)\b[^\n]{0,80}"
+)
+
+
+def item_spans(text):
+    """Item headings bounded by the next item heading. Clustered or dotted lines are the table of contents."""
+    matches = list(ITEM_HEAD.finditer(text or ""))
+    spans = []
+    for i, match in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else min(len(text), match.start() + 80000)
+        title = (match.group(2) or "").strip()
+        heading = match.group(0)
+        toc = bool(re.search(r"\.{4,}", heading)) or bool(re.search(r"\b\d{1,3}\s*$", title) and (end - match.start()) < 280)
+        spans.append({"item": match.group(1).lower(), "title": title, "start": match.start(), "end": end, "toc": toc})
+    return spans
+
+
+def _span_text(text, span):
+    if not span:
+        return ""
+    return (text or "")[span["start"]:span["end"]].strip()
+
+
+def _pick_item(spans, item):
+    cands = [span for span in spans if span["item"] == item and not span["toc"]]
+    if not cands:
         return None
-    return best.strip()
+    return max(cands, key=lambda span: span["end"] - span["start"])
+
+
+def _looks_like_sales_table(body):
+    lines = (body or "").splitlines()
+    rest = "\n".join(lines[1:]) if len(lines) > 1 else (body or "")
+    low = rest.lower()
+    if "revenue recognition" in low or "recognized when" in low:
+        return False
+    digits = sum(ch.isdigit() for ch in rest)
+    letters = sum(ch.isalpha() for ch in rest)
+    return "net sales" in low and letters > 0 and digits > letters * 0.2
+
+
+def _looks_like_other_section(body, section):
+    head = (body or "")[:600].lower()
+    if section == "mdna" and "risk factor" in head and "management" not in head:
+        return "looks like risk factors"
+    if section == "risk" and "management's discussion" in head and "risk factor" not in head:
+        return "looks like MD&A"
+    if section == "policies" and _looks_like_sales_table(body):
+        return "looks like a product sales table"
+    if section == "segments" and "segment" not in head and ("earnings per share" in head or "management's discussion" in head):
+        return "looks like MD&A or the EPS note"
+    return None
+
+
+def _section_result(body, section):
+    body = (body or "").strip()
+    if len(body) < 80:
+        return {"found": False, "confidence": "low", "reason": "heading not found or section too short", "text": body or None}
+    reason = _looks_like_other_section(body, section)
+    if reason:
+        return {"found": False, "confidence": "low", "reason": reason, "text": body[:400]}
+    head = body[:500].lower()
+    expected = {
+        "risk": ("risk factor", "risk factors"),
+        "mdna": ("management", "discussion"),
+        "policies": ("accounting polic", "revenue recognition"),
+        "segments": ("segment",),
+    }[section]
+    confidence = "high" if any(token in head for token in expected) else "medium"
+    return {"found": True, "confidence": confidence, "text": body}
+
+
+def _note_slice(text, start, end, headings):
+    window = text[start:end]
+    match = None
+    for heading in headings:
+        found = re.search(heading, window, re.I)
+        if found and (match is None or found.start() < match.start()):
+            match = found
+    if not match:
+        return ""
+    rest = window[match.start():]
+    nxt = NOTE_HEAD.search(rest, 40)
+    if nxt:
+        rest = rest[:nxt.start()]
+    return rest.strip()
+
+
+def _spans_overlap(a, b):
+    if not a or not b:
+        return False
+    return a["start"] < b["end"] and b["start"] < a["end"] and abs(a["start"] - b["start"]) < 80
+
+
+def extract_sections(text, form="10-K"):
+    """Item 1A, MD&A, accounting policies, and segments, skipping the table of contents."""
+    form_name = (form or "10-K").upper()
+    spans = item_spans(text or "")
+    mdna_item = "2" if form_name.startswith("10-Q") else "7"
+    notes_item = "1" if form_name.startswith("10-Q") else "8"
+    risk = _pick_item(spans, "1a")
+    mdna = _pick_item(spans, mdna_item)
+    notes = _pick_item(spans, notes_item)
+    notes_start = notes["start"] if notes else 0
+    notes_end = notes["end"] if notes else len(text or "")
+    policies = _note_slice(text or "", notes_start, notes_end, SECTION_STARTS["policies"])
+    segments = _note_slice(text or "", notes_start, notes_end, SECTION_STARTS["segments"])
+    if _spans_overlap(risk, mdna):
+        mdna = None
+        mdna_body = ""
+    else:
+        mdna_body = _span_text(text, mdna)
+    out = {
+        "risk": _section_result(_span_text(text, risk), "risk"),
+        "mdna": _section_result(mdna_body, "mdna"),
+        "policies": _section_result(policies, "policies"),
+        "segments": _section_result(segments, "segments"),
+    }
+    if risk and mdna is None and form_name.startswith("10-K"):
+        out["mdna"] = {"found": False, "confidence": "low", "reason": "overlaps Item 1A or Item 7 was not found", "text": None}
+    risk_text = (out["risk"].get("text") or "")[:400]
+    mdna_text = (out["mdna"].get("text") or "")[:400]
+    if out["mdna"].get("found") and risk_text and mdna_text and risk_text == mdna_text:
+        out["mdna"] = {"found": False, "confidence": "low", "reason": "same text as risk factors", "text": mdna_text}
+    return out
+
+
+def extract_section(text, section, form="10-Q"):
+    """One section's text, or None when it was not found. Prefer extract_sections for confidence."""
+    found = extract_sections(text, form).get(section) or {}
+    if not found.get("found"):
+        return None
+    return found.get("text")
 
 
 def paragraphs(text):
     return [p.strip() for p in re.split(r"\n\s*\n", text or "") if len(p.strip()) > 40]
 
 
-def paragraph_diff(old_text, new_text):
+def paragraph_diff(old_text, new_text, limit=30):
     old_p, new_p = paragraphs(old_text), paragraphs(new_text)
     used = set()
     changed, removed, added = [], [], []
-    for i, src in enumerate(old_p):
+    for src in old_p:
         best_j, best = None, 0.0
         for j, dst in enumerate(new_p):
             if j in used:
@@ -544,21 +725,48 @@ def paragraph_diff(old_text, new_text):
     for j, dst in enumerate(new_p):
         if j not in used:
             added.append({"text": dst[:800]})
+    counts = {"added": len(added), "removed": len(removed), "changed": len(changed)}
+    cap = max(int(limit or 0), 0)
+    truncated = any(counts[key] > cap for key in counts)
     return {
-        "added": added[:30],
-        "removed": removed[:30],
-        "changed": changed[:30],
-        "counts": {"added": len(added), "removed": len(removed), "changed": len(changed)},
+        "added": added[:cap],
+        "removed": removed[:cap],
+        "changed": changed[:cap],
+        "counts": counts,
+        "truncated": truncated,
+        "limit": cap,
     }
 
 
-def credit_metrics(values, rate_shock_bps=None):
-    """values: {key: number or None}. Capex is treated as a cash outflow."""
-    debt = (values.get("long_term_debt") or 0) + (values.get("current_debt") or 0)
-    cash = (values.get("cash") or 0) + (values.get("sti") or 0)
+def _sum_present(values, keys):
+    present = [values.get(key) for key in keys if values.get(key) is not None]
+    if not present:
+        return None
+    return sum(present)
+
+
+def parse_bps_list(text):
+    if text is None or text == "":
+        return None
+    if isinstance(text, (int, float)):
+        return [float(text)]
+    return [float(part.strip()) for part in str(text).split(",") if part.strip()]
+
+
+def credit_metrics(values, rate_shock_bps=None, floating_share=None, floating_source=None):
+    """values: {key: number or None}. Capex is treated as a cash outflow.
+
+    total_debt includes commercial paper and short-term borrowings. Lease
+    liabilities are separate. Cash includes current marketable securities.
+    """
+    debt = _sum_present(values, ("long_term_debt", "current_debt", "commercial_paper", "short_term_borrowings"))
+    leases = _sum_present(values, ("lease_current", "lease_noncurrent"))
+    cash = _sum_present(values, ("cash", "sti", "marketable_current"))
     ebit = values.get("ebit")
     da = values.get("da") or 0
-    ebitda = None if ebit is None else ebit + da
+    ebitda = None if ebit is None else ebit + (da or 0)
+    if ebit is None:
+        ebitda = None
     interest = values.get("interest_expense")
     ocf = values.get("ocf")
     capex = values.get("capex")
@@ -566,38 +774,210 @@ def credit_metrics(values, rate_shock_bps=None):
     if ocf is not None and capex is not None:
         fcf = ocf - abs(capex)
     net_lev = None
-    if ebitda not in (None, 0):
+    if ebitda not in (None, 0) and debt is not None and cash is not None:
         net_lev = round((debt - cash) / ebitda, 3)
+    elif ebitda not in (None, 0) and debt is not None:
+        net_lev = round(debt / ebitda, 3)
     coverage = None
     if interest not in (None, 0) and ebit is not None:
         coverage = round(ebit / abs(interest), 3)
+    shocks_in = parse_bps_list(rate_shock_bps)
     shocked = None
     assumption = None
-    if rate_shock_bps is not None:
-        floating = values.get("maturity_next_12_months")
-        if floating is None:
-            assumption = "Rate shock was not applied: the next-twelve-months maturity concept was not reported."
-        elif interest is None or ebit is None:
-            assumption = "Rate shock was not applied: EBIT or interest expense was missing."
-        else:
-            extra = floating * (float(rate_shock_bps) / 10000.0)
-            new_interest = abs(interest) + extra
-            shocked = None if new_interest == 0 else round(ebit / new_interest, 3)
+    rate_shocks = []
+    if shocks_in:
+        maturity = values.get("maturity_next_12_months")
+        if floating_share is not None and debt is not None:
+            base = debt * float(floating_share)
             assumption = (
-                "Rate shock assumes only debt maturing in the next twelve months reprices, "
-                f"by {rate_shock_bps:g} basis points. The rest of the debt keeps the reported interest expense. "
-                "This is not a split of floating versus fixed rate debt."
+                f"Rate shock reprices {float(floating_share):.0%} of total debt"
+                + (f" ({floating_source})." if floating_source else " (floating share supplied for this run).")
+                + " The rest keeps the reported interest expense."
             )
+        elif maturity is not None:
+            base = maturity
+            assumption = (
+                "No variable-rate share was tagged. The listed basis points reprice only debt maturing in the next twelve months. "
+                "The rest of the debt keeps the reported interest expense."
+            )
+        else:
+            base = None
+            assumption = "Rate shock was not applied: no variable-rate share was tagged and the next-twelve-months maturity was missing."
+        if base is None or interest is None or ebit is None:
+            if interest is None or ebit is None:
+                assumption = "Rate shock was not applied: EBIT or interest expense was missing for this period."
+        else:
+            for bps in shocks_in:
+                extra = base * (float(bps) / 10000.0)
+                new_interest = abs(interest) + extra
+                coverage_bps = None if new_interest == 0 else round(ebit / new_interest, 3)
+                rate_shocks.append({"bps": bps, "repriced_principal": round(base, 2), "interest_coverage": coverage_bps})
+            if len(rate_shocks) == 1:
+                shocked = rate_shocks[0]["interest_coverage"]
     return {
-        "total_debt": debt or None,
-        "cash_and_sti": cash or None,
+        "total_debt": debt,
+        "lease_liabilities": leases,
+        "total_debt_incl_leases": None if debt is None and leases is None else (debt or 0) + (leases or 0),
+        "cash_and_sti": cash,
+        "marketable_noncurrent": values.get("marketable_noncurrent"),
         "ebitda": ebitda,
         "fcf": fcf,
         "net_leverage": net_lev,
         "interest_coverage": coverage,
         "interest_coverage_rate_shock": shocked,
+        "rate_shocks": rate_shocks or None,
         "rate_shock_assumption": assumption,
     }
+
+
+def fact_for_end(rows, end, fp_hint=None):
+    """A fact for this period end only. Comparative columns filed later are a different end."""
+    if not end:
+        return None
+    same = [row for row in rows if (row.get("end") or "")[:10] == end[:10] and row.get("val") is not None]
+    if not same:
+        return None
+    if fp_hint:
+        same = _closest_duration(same, fp_hint)
+    forms = [row for row in same if row.get("form") in {"10-K", "10-Q", "20-F", "40-F", "TTM"}]
+    pool = forms or same
+    pool.sort(key=lambda row: row.get("filed") or "", reverse=True)
+    return pool[0]
+
+
+def first_fact_for_end(facts, names, end, fp_hint=None):
+    for name in names:
+        row = fact_for_end(concept_rows(facts, [name]), end, fp_hint)
+        if row:
+            return row
+    return None
+
+
+def latest_fy_end(facts):
+    for names in (TIE_CONCEPTS["revenue"], CREDIT_CONCEPTS["ebit"], TIE_CONCEPTS["net_income"]):
+        rows = [row for row in concept_rows(facts, names, {"10-K", "20-F", "40-F"}) if (row.get("fp") or "").upper() == "FY"]
+        if not rows:
+            continue
+        current = _same_period(rows)
+        current = _closest_duration(current, "FY")
+        if current:
+            return current[0]["end"][:10]
+    return None
+
+
+def ttm_quarter_ends(facts):
+    rows = concept_rows(facts, TIE_CONCEPTS["revenue"], {"10-Q", "10-K", "20-F", "40-F"})
+    ends = []
+    for row in sorted(rows, key=lambda item: item.get("end") or "", reverse=True):
+        days = _duration_days(row)
+        if days is None or not (70 <= days <= 120):
+            continue
+        end = row["end"][:10]
+        if end not in ends:
+            ends.append(end)
+        if len(ends) == 4:
+            break
+    return ends
+
+
+def sum_facts_for_ends(facts, names, ends):
+    if len(ends) < 4:
+        return None
+    total = 0.0
+    used = []
+    concept = None
+    for end in ends:
+        row = first_fact_for_end(facts, names, end, "Q1")
+        if row is None:
+            return None
+        total += float(row["val"])
+        used.append(row)
+        concept = concept or row.get("concept")
+    return {
+        "val": total,
+        "concept": concept,
+        "end": ends[0],
+        "start": used[-1].get("start"),
+        "ends": list(ends),
+        "form": "TTM",
+        "filed": used[0].get("filed"),
+        "accn": used[0].get("accn"),
+        "fy": used[0].get("fy"),
+        "fp": "TTM",
+    }
+
+
+def variable_rate_share(facts, end):
+    """Return (share 0-1, concept) when the filing tags a variable-rate portion for this period."""
+    for taxonomy, concepts in (facts or {}).items():
+        if not isinstance(concepts, dict):
+            continue
+        for name, node in concepts.items():
+            if not re.search(r"variable|floating", name, re.I):
+                continue
+            if not re.search(r"debt|borrow|percent|share|portion|ratio", name, re.I):
+                continue
+            row = fact_for_end(concept_rows({taxonomy: {name: node}}, [name]), end, None)
+            if not row or row.get("val") is None:
+                continue
+            val = float(row["val"])
+            if 1 < val <= 100:
+                val = val / 100.0
+            if 0 <= val <= 1:
+                return val, name
+    return None, None
+
+
+def financial_issuer(sic, ebit_missing):
+    if sic and str(sic).isdigit() and 6000 <= int(sic) <= 6799:
+        return True
+    return bool(ebit_missing)
+
+
+def period_mismatch(lines, anchor_end):
+    bad = []
+    for key, row in (lines or {}).items():
+        if not row or not isinstance(row, dict):
+            continue
+        end = (row.get("end") or "")[:10]
+        if end and anchor_end and end != anchor_end[:10]:
+            bad.append(key)
+    return bad
+
+
+def expand_form_filter(forms):
+    """Treat legacy SC 13D/G names and the 2024 SCHEDULE 13D/G names as the same filter."""
+    if not forms:
+        return None
+    out = set()
+    for raw in forms:
+        form = (raw or "").upper().strip()
+        if not form:
+            continue
+        out.add(form)
+        if "13D" in form or "13G" in form:
+            if form.startswith("SCHEDULE "):
+                out.add("SC " + form[len("SCHEDULE "):])
+            elif form.startswith("SC "):
+                out.add("SCHEDULE " + form[len("SC "):])
+    return out
+
+
+def schedule_13_label(form):
+    name = (form or "").upper()
+    if "13D" in name and (name.startswith("SC ") or name.startswith("SCHEDULE ")):
+        return "SC 13D"
+    if "13G" in name and (name.startswith("SC ") or name.startswith("SCHEDULE ")):
+        return "SC 13G"
+    return None
+
+
+def estimate_change(current, prior, revisions):
+    if prior is not None and current is not None:
+        return {"source": "cached_scan", "prior": prior, "current": current}
+    if revisions:
+        return {"source": "yahoo_revisions", "revisions": revisions}
+    return None
 
 
 def parse_since(text):
@@ -725,10 +1105,12 @@ def flag_watch_row(row, move_pct):
     for filing in row.get("filings") or []:
         form = (filing.get("form") or "").upper()
         label = None
-        for prefix in ("8-K", "10-Q", "10-K", "SC 13D", "SC 13G"):
-            if form.startswith(prefix):
-                label = prefix
-                break
+        label = schedule_13_label(form)
+        if label is None:
+            for prefix in ("8-K", "10-Q", "10-K"):
+                if form.startswith(prefix):
+                    label = prefix
+                    break
         if label and label not in seen:
             seen.add(label)
             flags.append(label)

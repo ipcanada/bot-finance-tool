@@ -57,7 +57,7 @@ class FinExtTests(unittest.TestCase):
             self.assertNotIn("SEC_USER_AGENT", path.read_text(encoding="utf-8"), path.name)
 
     def test_version_and_help_name_the_new_sources(self):
-        self.assertEqual(fin.__version__, "1.5.1")
+        self.assertEqual(fin.__version__, "1.5.2")
         help_text = subprocess.check_output([sys.executable, str(ROOT / "fin.py"), "--help"], text=True)
         self.assertIn("FRED", help_text)
         self.assertIn("Bank of Canada", help_text)
@@ -217,7 +217,7 @@ class FinExtTests(unittest.TestCase):
         row = {"price_move_pct": 6.0, "form4_count": 2, "filings": [{"form": "8-K"}, {"form": "SC 13D/A"}]}
         flags = fin_ext.flag_watch_row(row, 5)
         self.assertIn("8-K", flags)
-        self.assertIn("SC 13D", flags)
+        self.assertIn("SC 13D/A", flags)
         self.assertIn("form 4 x2", flags)
         quiet = fin_ext.flag_watch_row({"price_move_pct": 1.0, "filings": [], "form4_count": 0}, 5)
         self.assertEqual(quiet, [])
@@ -329,7 +329,7 @@ class FinExtTests(unittest.TestCase):
         allowed = fin_ext.expand_form_filter(["SC 13G/A"])
         self.assertIn("SCHEDULE 13G/A", allowed)
         flags = fin_ext.flag_watch_row({"price_move_pct": 0, "filings": [{"form": "SCHEDULE 13G/A"}], "form4_count": 0}, 5)
-        self.assertIn("SC 13G", flags)
+        self.assertIn("SCHEDULE 13G/A", flags)
         missing = fin_ext.compare_pair(1.0, None, "diluted_eps")
         self.assertIsNone(missing["flag"])
         self.assertFalse(missing["compared"])
@@ -389,6 +389,134 @@ class FinExtTests(unittest.TestCase):
         self.assertEqual(dollars[0]["value_units"], "dollars")
         self.assertIn("value_usd_thousands", thousands[0])
         self.assertEqual(fin_ext.estimate_change({"eps": 1}, {"eps": 2}, None)["source"], "cached_scan")
+
+
+class Fixes152Tests(unittest.TestCase):
+    def test_form4_filing_level_footnote_sets_10b5(self):
+        xml = """<ownershipDocument>
+          <reportingOwner><reportingOwnerId><rptOwnerName>Example Officer</rptOwnerName></reportingOwnerId></reportingOwner>
+          <nonDerivativeTable><nonDerivativeTransaction>
+            <transactionDate><value>2026-03-01</value></transactionDate>
+            <transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+            <transactionAmounts>
+              <transactionShares><value>10</value></transactionShares>
+              <transactionPricePerShare><value>5</value></transactionPricePerShare>
+            </transactionAmounts>
+            <footnoteId id="F1"/>
+          </nonDerivativeTransaction></nonDerivativeTable>
+          <footnotes><footnote id="F1">The sale was made pursuant to a Rule 10b5-1 trading plan.</footnote></footnotes>
+        </ownershipDocument>"""
+        parsed = fin_ext.parse_form4(xml)
+        self.assertTrue(parsed["transactions"][0]["rule_10b5_1"])
+        self.assertEqual(fin_ext.summarize_insider(parsed["transactions"])["rule_10b5_1"], 1)
+
+    def test_debt_falls_back_and_flags_a_partial_ladder(self):
+        debt, source, partial = fin_ext.resolve_total_debt(
+            {"long_term_debt": None, "current_debt": 10, "debt_carrying": None}, 100
+        )
+        self.assertEqual(debt, 100)
+        self.assertEqual(source, "maturity_ladder")
+        self.assertTrue(partial)
+        whole, source, partial = fin_ext.resolve_total_debt(
+            {"long_term_debt": 80, "current_debt": 20}, 100
+        )
+        self.assertEqual(whole, 100)
+        self.assertFalse(partial)
+
+    def test_ttm_derives_quarters_and_refuses_a_gap(self):
+        def row(start, end, val, concept="NetCashProvidedByUsedInOperatingActivities"):
+            return {"start": start, "end": end, "val": val, "concept": concept, "filed": "2026-11-01", "form": "10-Q", "fp": "Q1"}
+        rows = [
+            row("2025-09-28", "2025-12-27", 10),
+            row("2025-09-28", "2026-03-28", 25),
+            row("2025-09-28", "2026-06-27", 40),
+            row("2025-09-28", "2026-09-26", 70),
+        ]
+        quarters = fin_ext.discrete_quarters(rows)
+        by_end = {item["end"]: item["val"] for item in quarters}
+        self.assertEqual(by_end["2025-12-27"], 10)
+        self.assertEqual(by_end["2026-03-28"], 15)
+        self.assertEqual(by_end["2026-06-27"], 15)
+        self.assertEqual(by_end["2026-09-26"], 30)
+        four, reason = fin_ext.last_four_contiguous(quarters)
+        self.assertIsNone(reason)
+        self.assertEqual(sum(item["val"] for item in four), 70)
+        hole = [
+            {"end": "2025-06-28", "val": 1},
+            {"end": "2025-12-27", "val": 1},
+            {"end": "2026-06-27", "val": 1},
+            {"end": "2026-09-26", "val": 1},
+        ]
+        missing, why = fin_ext.last_four_contiguous(hole)
+        self.assertIsNone(missing)
+        self.assertIn("contiguous", why)
+
+    def test_basis_spread_is_not_a_floating_share(self):
+        facts = {"us-gaap": {"DebtInstrumentBasisSpreadOnVariableRate1": {"units": {"pure": [
+            {"val": 0.04, "end": "2026-09-26", "form": "10-K", "filed": "2026-11-01"}
+        ]}}}}
+        self.assertEqual(fin_ext.variable_rate_share(facts, "2026-09-26"), (None, None))
+        facts["us-gaap"]["VariableRateDebtPercentage"] = {"units": {"pure": [
+            {"val": 25, "end": "2026-09-26", "form": "10-K", "filed": "2026-11-01"}
+        ]}}
+        share, concept = fin_ext.variable_rate_share(facts, "2026-09-26")
+        self.assertEqual(share, 0.25)
+        self.assertEqual(concept, "VariableRateDebtPercentage")
+
+    def test_interest_fallback_and_bank_period(self):
+        facts = {"us-gaap": {"InterestPaidNet": {"units": {"USD": [
+            {"val": 9, "start": "2025-09-28", "end": "2026-09-26", "fp": "FY", "form": "10-K", "filed": "2026-11-01"}
+        ]}}}}
+        row = fin_ext.first_fact_for_end(facts, fin_ext.CREDIT_CONCEPTS["interest_expense"], "2026-09-26", "FY")
+        self.assertEqual(row["concept"], "InterestPaidNet")
+        sub = {"filings": {"recent": {
+            "form": ["10-K", "10-Q"],
+            "filingDate": ["2026-02-01", "2026-08-01"],
+            "reportDate": ["2025-12-31", "2026-06-30"],
+        }}}
+        self.assertEqual(fin_ext.latest_report_period(sub)["end"], "2026-06-30")
+
+    def test_segment_heading_does_not_take_mdna_prose(self):
+        text = "\n".join([
+            "Item 7. Management's Discussion and Analysis",
+            "",
+            "Results improved. The business has one reportable segment mentioned here inside the discussion of revenue and margins for the year.",
+            "",
+            "Item 8. Financial Statements",
+            "",
+            "Note 1. Summary of Significant Accounting Policies",
+            "",
+            "Revenue is recognized when control of the example product transfers to the customer.",
+            "",
+            "Inventory is carried at the lower of cost and net realizable value.",
+            "",
+            "Note 2. Segment Information",
+            "",
+            "The company has two reportable segments, North and South, reviewed by the chief decision maker.",
+        ])
+        sections = fin_ext.extract_sections(text, "10-K")
+        self.assertTrue(sections["policies"]["found"])
+        self.assertIn("Inventory is carried", sections["policies"]["text"])
+        self.assertNotIn("Results improved", sections["policies"]["text"])
+        self.assertTrue(sections["segments"]["found"])
+        self.assertIn("North and South", sections["segments"]["text"])
+        self.assertNotIn("Results improved", sections["segments"]["text"])
+
+    def test_estimate_delta_and_versioned_cache(self):
+        change = fin_ext.estimate_change(1.2, 1.0, None, "2026-12-01T00:00:00+00:00", 3)
+        self.assertEqual(change["delta_pct"], 20.0)
+        self.assertEqual(change["prior_asof"], "2026-12-01T00:00:00+00:00")
+        self.assertTrue(change["flag"])
+        quiet = fin_ext.estimate_change(1.01, 1.0, None, "2026-12-01T00:00:00+00:00", 3)
+        self.assertFalse(quiet["flag"])
+        fin.CACHE = Path(tempfile.mkdtemp())
+        old = fin.CACHE / "responses" / "1.5.1"
+        old.mkdir(parents=True)
+        (old / "stale.json").write_text("{}")
+        fin._cache_purged[0] = False
+        removed = fin.cache_purge_other_versions()
+        self.assertGreaterEqual(removed, 1)
+        self.assertFalse((old / "stale.json").exists())
 
 
 if __name__ == "__main__":

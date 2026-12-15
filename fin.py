@@ -38,7 +38,7 @@ except ImportError:  # pragma: no cover
     print(json.dumps({"ok": False, "error": "pip install --user requests yfinance"}))
     sys.exit(2)
 
-__version__ = "1.5.1"
+__version__ = "1.5.2"
 VERSION = __version__
 AV_KEY = os.environ.get("ALPHAVANTAGE_API_KEY", "").strip()
 FH_KEY = os.environ.get("FINNHUB_API_KEY", "").strip()
@@ -540,7 +540,7 @@ UNCACHED = {"cache stats", "cache clear", "doctor", "chart income-sankey"}
 
 
 def _cache_identity(command, args):
-    raw = {"command": command}
+    raw = {"command": command, "version": __version__}
     for key, val in vars(args).items():
         if key in {"fn", "no_cache", "max_age"} or val in (None, False, []):
             continue
@@ -550,7 +550,34 @@ def _cache_identity(command, args):
 
 def _cache_file(identity):
     key = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
-    return CACHE / "responses" / f"{key}.json"
+    return CACHE / "responses" / __version__ / f"{key}.json"
+
+
+_cache_purged = [False]
+
+
+def cache_purge_other_versions():
+    """Drop response-cache files written by another fin.py version. Once per process."""
+    if _cache_purged[0]:
+        return 0
+    _cache_purged[0] = True
+    root = CACHE / "responses"
+    if not root.exists():
+        return 0
+    removed = 0
+    for child in list(root.iterdir()):
+        if child.is_file() and child.suffix == ".json":
+            child.unlink()
+            removed += 1
+        elif child.is_dir() and child.name != __version__:
+            for path in child.glob("*.json"):
+                path.unlink()
+                removed += 1
+            try:
+                child.rmdir()
+            except OSError:
+                pass
+    return removed
 
 
 def cache_read(identity, max_age):
@@ -580,20 +607,23 @@ def cache_write(identity, out):
     os.replace(tmp, path)
 
 
-def cache_stats():
+def _response_files():
     root = CACHE / "responses"
-    files = list(root.glob("*.json")) if root.exists() else []
-    return {"dir": str(CACHE), "files": len(files), "bytes": sum(p.stat().st_size for p in files)}
+    if not root.exists():
+        return []
+    return [path for path in root.rglob("*.json") if path.is_file()]
+
+
+def cache_stats():
+    files = _response_files()
+    return {"dir": str(CACHE), "files": len(files), "bytes": sum(path.stat().st_size for path in files)}
 
 
 def cache_clear():
-    root = CACHE / "responses"
-    n = 0
-    if root.exists():
-        for path in root.glob("*.json"):
-            path.unlink()
-            n += 1
-    return {"dir": str(CACHE), "removed": n}
+    files = _response_files()
+    for path in files:
+        path.unlink()
+    return {"dir": str(CACHE), "removed": len(files)}
 
 
 def public_get(url, timeout=20):
@@ -3134,7 +3164,7 @@ def cmd_insider(a, R):
         rows = [r for r in rows if (r.get("filed") or "") >= cutoff]
         parsed = []
         unparsed = []
-        cap = 25
+        cap = getattr(a, "max_filings", None) or 25
         for row in rows[:cap]:
             xml, _names, link = _cached_form4_xml(cik, row["accession"], getattr(a, "no_cache", False))
             if not xml:
@@ -3151,7 +3181,7 @@ def cmd_insider(a, R):
                 txn["link"] = row["url"]
             parsed.append({**body, "filed": row["filed"], "accession": row["accession"], "link": link or row["url"]})
         for row in rows[cap:]:
-            unparsed.append({"accession": row["accession"], "filed": row["filed"], "reason": "not fetched; past the 25 filing parse cap"})
+            unparsed.append({"accession": row["accession"], "filed": row["filed"], "reason": f"not fetched; past the {cap} filing parse cap"})
         flat = [t for p in parsed for t in p["transactions"]]
         if not parsed and not rows:
             raise Empty(f"no Form 4 in the last {a.days} days")
@@ -3159,6 +3189,7 @@ def cmd_insider(a, R):
             "entity": name, "cik": cik, "days": a.days,
             "filings": parsed, "transactions": flat, "summary": fin_ext.summarize_insider(flat),
             "filings_in_window": len(rows), "unparsed": unparsed, "unparsed_count": len(unparsed),
+            "max_filings": cap, "capped": len(rows) > cap,
         }, url
 
     R.try_sources([("sec_edgar", edgar)])
@@ -3432,16 +3463,19 @@ def cmd_credit(a, R):
         if period in {"latest", "annual"}:
             period = "fy"
         sic = None
+        sub = None
         try:
             _cik, _name, sub, _surl = _submissions(a.symbol, R.out["notes"])
             sic = (sub or {}).get("sic")
         except (Skip, Empty):
             sic = None
+        ttm_reason = None
         if period == "ttm":
-            ends = fin_ext.ttm_quarter_ends(facts)
-            anchor = ends[0] if ends else None
-            if len(ends) < 4:
-                raise Empty("need four single-quarter facts for --period ttm")
+            template, ttm_reason = fin_ext.ttm_flow(facts, fin_ext.TIE_CONCEPTS["revenue"])
+            ends = list((template or {}).get("ends") or [])
+            anchor = (template or {}).get("end")
+            if ttm_reason:
+                R.out["notes"].append("TTM was not built: " + ttm_reason + ".")
         else:
             period = "fy"
             ends = []
@@ -3452,21 +3486,24 @@ def cmd_credit(a, R):
         missing = []
         for key, names in fin_ext.CREDIT_CONCEPTS.items():
             if period == "ttm" and key in DURATION_CREDIT:
-                row = fin_ext.sum_facts_for_ends(facts, names, ends)
+                row, reason = fin_ext.ttm_on_ends(facts, names, ends) if ends else (None, ttm_reason)
+                if row is None and reason and key != "interest_expense":
+                    R.out["notes"].append(f"{key}: {reason}.")
             else:
                 hint = "FY" if period == "fy" and key in DURATION_CREDIT else None
-                row = fin_ext.first_fact_for_end(facts, names, anchor, hint)
+                row = fin_ext.first_fact_for_end(facts, names, anchor, hint) if anchor else None
             if row:
                 fin_ext.attach_filing_links(cik, [row] if row.get("accn") else [])
             else:
                 missing.append(key)
             picked[key] = row
+        carrying = fin_ext.first_fact_for_end(facts, ["DebtInstrumentCarryingAmount"], anchor, None) if anchor else None
         maturities = {}
         for label, concept in fin_ext.MATURITY_CONCEPTS:
             names = [concept]
             if label == "thereafter":
                 names.append("LongTermDebtMaturitiesRepaymentsOfPrincipalThereafter")
-            row = fin_ext.sum_facts_for_ends(facts, names, ends) if period == "ttm" else fin_ext.first_fact_for_end(facts, names, anchor, "FY")
+            row = fin_ext.first_fact_for_end(facts, names, anchor, "FY" if period == "fy" else None) if anchor else None
             if row and row.get("accn"):
                 fin_ext.attach_filing_links(cik, [row])
             elif not row:
@@ -3475,23 +3512,41 @@ def cmd_credit(a, R):
         if missing:
             R.out["notes"].append("Missing for " + (anchor or "the period") + ", left null (not taken from another year): " + ", ".join(missing) + ".")
         values = {key: None if row is None else row.get("val") for key, row in picked.items()}
+        values["debt_carrying"] = None if carrying is None else carrying.get("val")
         values["maturity_next_12_months"] = None if maturities.get("next_12_months") is None else maturities["next_12_months"].get("val")
+        values["maturity_ladder"] = fin_ext.ladder_total({label: None if row is None else row.get("val") for label, row in maturities.items()})
+        interest_row = picked.get("interest_expense")
+        if getattr(a, "interest_expense", None) is not None:
+            values["interest_expense"] = a.interest_expense
+            values["interest_source"] = "override"
+        elif interest_row and interest_row.get("concept") == "InterestPaidNet":
+            values["interest_source"] = "InterestPaidNet cash proxy"
+        elif interest_row:
+            values["interest_source"] = interest_row.get("concept")
+        else:
+            values["interest_source"] = None
         share = getattr(a, "floating_share", None)
-        share_source = "the --floating-share value" if share is not None else None
-        if share is None:
-            tagged, concept = fin_ext.variable_rate_share(facts, anchor)
-            if tagged is not None:
+        if share is not None:
+            share_source = "override"
+        else:
+            tagged, concept = fin_ext.variable_rate_share(facts, anchor) if anchor else (None, None)
+            if tagged is None:
+                share = None
+                share_source = "not_tagged"
+            else:
                 share = tagged
-                share_source = f"filing concept {concept}"
+                share_source = concept
         metrics = fin_ext.credit_metrics(values, getattr(a, "rate_shock", None), floating_share=share, floating_source=share_source)
         mismatched = fin_ext.period_mismatch({**picked, **maturities}, anchor)
         if metrics.get("rate_shock_assumption"):
             R.out["notes"].append(metrics["rate_shock_assumption"])
         bank = fin_ext.financial_issuer(sic, picked.get("ebit") is None)
         basics = {}
+        report = fin_ext.latest_report_period(sub)
+        bank_end = (report or {}).get("end") or anchor
         if bank:
             for key, names in BANK_CONCEPTS.items():
-                basics[key] = fin_ext.first_fact_for_end(facts, names, anchor, None)
+                basics[key] = fin_ext.first_fact_for_end(facts, names, bank_end, None) if bank_end else None
             R.out["notes"].append(
                 "Financial issuer"
                 + (f" (SIC {sic})" if sic else " (no EBIT concept for this period)")
@@ -3501,6 +3556,7 @@ def cmd_credit(a, R):
         return {
             "entity": facts_doc.get("entityName"), "cik": cik, "sic": sic,
             "period": period, "period_end": anchor, "quarter_ends": ends or None,
+            "bank_period_end": bank_end if bank else None,
             "financial_issuer": bank,
             "lines": picked,
             "maturities": maturities,
@@ -3543,20 +3599,30 @@ def _watch_estimates(ticker):
     return out or None, revisions
 
 
-def _watch_estimate_change(symbol, current, revisions, no_cache):
+def _watch_estimate_change(symbol, current, revisions, threshold):
     path = CACHE / "watchlist" / f"{symbol.upper()}.json"
-    prior = None
-    if path.exists() and not no_cache:
+    snaps = []
+    if path.exists():
         try:
-            prior = json.loads(path.read_text()).get("estimates")
+            snaps = list(json.loads(path.read_text()).get("snapshots") or [])
         except (OSError, json.JSONDecodeError):
-            prior = None
-    if current is not None and not no_cache:
+            snaps = []
+    prior = snaps[-1] if snaps else None
+    value = fin_ext._consensus_number(current)
+    if value is not None:
+        snaps.append({"asof": now_utc(), "value": value})
+        snaps = snaps[-8:]
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({"estimates": current}))
+        tmp.write_text(json.dumps({"snapshots": snaps}))
         os.replace(tmp, path)
-    return fin_ext.estimate_change(current, prior, revisions)
+    return fin_ext.estimate_change(
+        value,
+        None if prior is None else prior.get("value"),
+        revisions,
+        None if prior is None else prior.get("asof"),
+        threshold,
+    )
 
 
 def _watch_earnings_date(ticker):
@@ -3575,7 +3641,7 @@ def _watch_earnings_date(ticker):
     return min(upcoming) if upcoming else None
 
 
-def _watch_one(symbol, since, move_pct, notes, filings_cap=60, no_cache=False):
+def _watch_one(symbol, since, move_pct, notes, filings_cap=60, no_cache=False, estimate_threshold=3):
     row = {"symbol": symbol, "price_move_pct": None, "filings": [], "form4_count": 0, "estimates": None, "estimate_change": None, "next_earnings": None, "flags": [], "error": None, "filings_capped": False}
     price_error = None
     try:
@@ -3592,7 +3658,7 @@ def _watch_one(symbol, since, move_pct, notes, filings_cap=60, no_cache=False):
         row["price_window"] = {"from": closes[0][0], "to": closes[-1][0]} if closes else None
         estimates, revisions = _watch_estimates(t)
         row["estimates"] = estimates
-        row["estimate_change"] = _watch_estimate_change(symbol, estimates, revisions, no_cache)
+        row["estimate_change"] = _watch_estimate_change(symbol, estimates, revisions, estimate_threshold)
         row["next_earnings"] = _watch_earnings_date(t)
     except Exception as exc:
         price_error = f"{type(exc).__name__}: {exc}"
@@ -3613,6 +3679,8 @@ def _watch_one(symbol, since, move_pct, notes, filings_cap=60, no_cache=False):
         row["error"] = filing_error or price_error or "unknown ticker"
     if row["filings_capped"]:
         row["flags"].append(f"filings cap {filings_cap} hit")
+    if (row.get("estimate_change") or {}).get("flag"):
+        row["flags"].append(f"estimate move {row['estimate_change'].get('delta_pct')}%")
     row["flags"].extend(fin_ext.flag_watch_row(row, move_pct))
     return row
 
@@ -3633,7 +3701,7 @@ def cmd_watchlist(a, R):
         return
     since = dt.date.today() - dt.timedelta(days=days)
     cap = getattr(a, "filings_cap", None) or 60
-    rows = [_watch_one(sym, since, a.move_pct, R.out["notes"], cap, getattr(a, "no_cache", False)) for sym in symbols]
+    rows = [_watch_one(sym, since, a.move_pct, R.out["notes"], cap, getattr(a, "no_cache", False), getattr(a, "estimate_threshold", 3)) for sym in symbols]
     flagged = [{"symbol": row["symbol"], "flags": row["flags"]} for row in rows if row["flags"]]
     ok = any(row["price_move_pct"] is not None or row["filings"] or row["form4_count"] for row in rows)
     R.out.update(ok=ok, source="yahoo+sec_edgar", source_url=None, retrieved_at_utc=now_utc(),
@@ -3732,6 +3800,7 @@ def main(argv=None):
     q.add_argument("--period", default="latest", help="latest, FY2025, or Q3-2026")
     q = add("insider", cmd_insider, src=False, help="Form 4 insider transactions from EDGAR")
     q.add_argument("--days", type=int, default=90)
+    q.add_argument("--max-filings", dest="max_filings", type=int, default=25, help="Form 4 filings to parse; capped is true when the window is longer")
     q = add("13f", cmd_13f, symbol=False, src=False, help="13F-HR holdings for a filer, or holder context for an issuer")
     q.add_argument("symbol", nargs="?", help="issuer ticker")
     q.add_argument("--filer", help="manager CIK or ticker")
@@ -3749,6 +3818,7 @@ def main(argv=None):
     q.add_argument("--period", default="fy", choices=["fy", "ttm", "latest"], help="latest fiscal year (fy, latest) or trailing twelve months")
     q.add_argument("--rate-shock", dest="rate_shock", help="basis points, or a comma list such as 100,200,300")
     q.add_argument("--floating-share", dest="floating_share", type=float, help="share of debt that reprices, from 0 to 1")
+    q.add_argument("--interest-expense", dest="interest_expense", type=float, help="override interest expense for this period")
     q = add("earnings", cmd_earnings, help="EPS history, surprises, next date")
     q.add_argument("--kind", default="all", choices=["history", "surprises", "calendar", "all"]); q.add_argument("--limit", type=int, default=8)
     q = add("estimates", cmd_estimates, help="consensus EPS/revenue, revisions, price targets"); q.add_argument("--limit", type=int, default=8)
@@ -3810,6 +3880,7 @@ def main(argv=None):
     ws.add_argument("--since", default="7d", help="window such as 7d or 2w")
     ws.add_argument("--move-pct", dest="move_pct", type=float, default=5, help="flag absolute moves at least this large")
     ws.add_argument("--filings-cap", dest="filings_cap", type=int, default=60, help="max EDGAR filings read per ticker; the row is flagged when the cap is hit")
+    ws.add_argument("--estimate-threshold", dest="estimate_threshold", type=float, default=3, help="flag estimate moves at least this percent")
     ws.set_defaults(fn=cmd_watchlist)
     cachep = sp.add_parser("cache", help="response cache under FIN_CACHE_DIR (default ~/.cache/fin-py)")
     cache_sp = cachep.add_subparsers(dest="cache_cmd", required=True)
@@ -3851,6 +3922,7 @@ def main(argv=None):
     ik.add_argument("--no-render", action="store_true", help="only write --spec-out; do not draw (no matplotlib needed)")
     ik.set_defaults(fn=cmd_chart_income_sankey)
 
+    cache_purge_other_versions()
     a = p.parse_args(argv)
     command = a.cmd
     if command == "chart":

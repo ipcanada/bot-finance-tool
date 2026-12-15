@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.2 — 2026-12-15
+
+### Fixed
+
+- `insider` reads filing-level footnotes and remarks, so a Rule 10b5-1 plan mentioned there sets `rule_10b5_1`. `--max-filings` defaults to 25 and `capped` is true when the window is longer.
+- `credit` no longer treats a current-debt fragment as total debt. It falls back to the carrying amount or the maturity ladder, and `debt_partial` is true when that total and the ladder differ by more than 10%. `--period ttm` builds four contiguous quarters from year-to-date figures (Q4 is the fiscal year minus the nine-month total) and returns null with a reason when four quarters cannot be built. A basis-spread tag is not a floating-rate share; `floating_share_source` is `not_tagged` unless `--floating-share` is set. Interest can come from `InterestPaidNet` as a labelled cash proxy, or from `--interest-expense`. `interest_source` names which. Bank deposits, assets, and equity use the latest filing's period of report.
+- `filing-diff` matches note headings only as their own lines. Segment and policy cuts drop to low confidence when the keywords or the shape do not fit.
+- `watchlist` stores the last eight dated consensus snapshots and reports `prior_asof`, `delta_pct`, and a flag at `--estimate-threshold` (default 3%). 13D/G flags use the form name EDGAR filed, including `SCHEDULE 13G/A`.
+- The response cache is namespaced by `fin.py` version. The first run of a new version drops other versions' cached responses.
+
 ## 1.5.1 — 2026-12-14
 
 ### Fixed

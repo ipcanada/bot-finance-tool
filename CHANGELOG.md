@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.3 — 2026-12-15
+
+### Fixed
+
+- `net_leverage` is null when `debt_partial` is true, with a note that the debt total is incomplete. A rate shock that would scale that total is not applied.
+- Interest expense also tries `InterestExpenseNet`, `InterestAndDebtExpense`, IFRS `FinanceCosts`, and `InterestPaidNet` last, labelled cash interest. `interest_source` names the concept.
+- Bank lines include IFRS tags for deposits (including demand and term customer balances), loans, net interest income, credit-loss provisions, and CET1. If the period of report has no companyfacts tags, the lines are the latest tagged period and the note says so. A missing tag is named in the note.
+- Filing diffs split HTML block elements into paragraphs and keep headings separate from the following body text.
+- `estimate_change` covers current and next quarter plus this year and next year for EPS and revenue. The baseline is the Yahoo 30-day trend when present, else 7-day, else 90-day, else the previous scan, and the row says which.
+- Watchlist notes say 13D/13G and still match both `SCHEDULE 13D`/`13G` and the older `SC 13D`/`13G` names.
+
 ## 1.5.2 — 2026-12-15
 
 ### Fixed

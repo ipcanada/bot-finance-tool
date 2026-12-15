@@ -38,7 +38,7 @@ except ImportError:  # pragma: no cover
     print(json.dumps({"ok": False, "error": "pip install --user requests yfinance"}))
     sys.exit(2)
 
-__version__ = "1.5.2"
+__version__ = "1.5.3"
 VERSION = __version__
 AV_KEY = os.environ.get("ALPHAVANTAGE_API_KEY", "").strip()
 FH_KEY = os.environ.get("FINNHUB_API_KEY", "").strip()
@@ -259,7 +259,8 @@ def resolve_cik(sym, notes):
 def html_to_text(h):
     h = re.sub(r"(?is)<(script|style|head)[^>]*>.*?</\1>", " ", h)
     h = re.sub(r"(?is)<ix:header>.*?</ix:header>", " ", h)
-    h = re.sub(r"(?i)<br\s*/?>|</(p|div|tr|li|h\d|table)>", "\n", h)
+    h = re.sub(r"(?i)<br\s*/?>", "\n", h)
+    h = re.sub(r"(?i)</(p|div|tr|li|h\d|table|section)>", "\n\n", h)
     h = re.sub(r"(?i)</t[dh]>", " | ", h)
     h = re.sub(r"<[^>]+>", " ", h)
     h = htmllib.unescape(h).replace("\xa0", " ")
@@ -3448,9 +3449,22 @@ def cmd_filing_diff(a, R):
 
 
 BANK_CONCEPTS = {
-    "deposits": ["Deposits"],
+    "deposits": [
+        "Deposits", "DepositsFromCustomers", "CustomerDeposits",
+        "BalancesOnDemandDepositsFromCustomers", "BalancesOnTermDepositsFromCustomers",
+    ],
     "total_assets": ["Assets"],
     "equity": ["StockholdersEquity", "Equity", "EquityAttributableToOwnersOfParent"],
+    "net_interest_income": ["InterestIncomeExpenseNet", "InterestRevenueCalculatedUsingEffectiveInterestMethod"],
+    "credit_loss_provision": [
+        "ProvisionForLoanLeaseAndOtherLosses",
+        "ProvisionForLoanAndLeaseLosses",
+        "AdditionalAllowanceRecognisedInProfitOrLossAllowanceAccountForCreditLossesOfFinancialAssets",
+        "ImpairmentLossOnFinancialAssets",
+        "ImpairmentOfFinancialAssets",
+    ],
+    "loans": ["LoansAndLeasesReceivableNetReportedAmount", "LoansReceivableNet", "LoansAndAdvances", "LoansAndReceivables"],
+    "cet1": ["CommonEquityTier1CapitalRatio", "CommonEquityTierOneCapitalRatio"],
 }
 DURATION_CREDIT = {"interest_expense", "ebit", "da", "ocf", "capex"}
 
@@ -3520,7 +3534,7 @@ def cmd_credit(a, R):
             values["interest_expense"] = a.interest_expense
             values["interest_source"] = "override"
         elif interest_row and interest_row.get("concept") == "InterestPaidNet":
-            values["interest_source"] = "InterestPaidNet cash proxy"
+            values["interest_source"] = "InterestPaidNet cash interest"
         elif interest_row:
             values["interest_source"] = interest_row.get("concept")
         else:
@@ -3545,14 +3559,28 @@ def cmd_credit(a, R):
         report = fin_ext.latest_report_period(sub)
         bank_end = (report or {}).get("end") or anchor
         if bank:
-            for key, names in BANK_CONCEPTS.items():
-                basics[key] = fin_ext.first_fact_for_end(facts, names, bank_end, None) if bank_end else None
-            R.out["notes"].append(
+            form = ((report or {}).get("form") or "").upper()
+            basics, missing_bank, used_end, shifted = fin_ext.bank_lines(facts, BANK_CONCEPTS, bank_end)
+            note = (
                 "Financial issuer"
                 + (f" (SIC {sic})" if sic else " (no EBIT concept for this period)")
                 + ". Interest coverage, EBITDA, and net leverage are not meaningful for a bank or insurer. "
-                "Deposits, total assets, and equity are included when that period tags them."
+                + "Bank lines use the latest filing period of report"
+                + (f" ({form} {bank_end})" if form and bank_end else "")
+                + ", including IFRS ifrs-full tags for 40-F filers: deposits, loans, net interest income, credit-loss provisions, and CET1 when tagged."
             )
+            if shifted:
+                note += f" That period has no companyfacts tags, so the lines are the latest tagged period {used_end}."
+                bank_end = used_end
+            deposits = basics.get("deposits") or {}
+            if deposits.get("partial"):
+                note += " Deposits is the one customer-deposit component tagged for that period, not a full total."
+            nii = basics.get("net_interest_income") or {}
+            if nii.get("derived"):
+                note += " Net interest income is RevenueFromInterest minus InterestExpense for the same period, not a tagged net figure."
+            if missing_bank:
+                note += " Not tagged for that period: " + ", ".join(missing_bank) + "."
+            R.out["notes"].append(note)
         return {
             "entity": facts_doc.get("entityName"), "cik": cik, "sic": sic,
             "period": period, "period_end": anchor, "quarter_ends": ends or None,
@@ -3568,6 +3596,8 @@ def cmd_credit(a, R):
     R.try_sources([("sec_edgar", edgar)])
     if not any("Financial issuer" in note for note in R.out["notes"]):
         R.out["notes"].append("Every figure is for the same period end. A missing concept stays null instead of using another year. Total debt includes commercial paper and short-term borrowings. Leases are separate. Cash includes current marketable securities. Net leverage uses that debt and cash, not leases. EBITDA is EBIT plus depreciation and amortization. FCF is operating cash flow minus the absolute value of capex.")
+    if R.out.get("ok") and (R.out["data"].get("metrics") or {}).get("debt_partial"):
+        R.out["notes"].append((R.out["data"]["metrics"].get("net_leverage_note") or "debt_partial is true, so net_leverage is null."))
     if R.out.get("ok") and R.out["data"].get("period_mismatch"):
         R.out["notes"].append("period_mismatch: " + ", ".join(R.out["data"]["period_mismatch"]))
 
@@ -3608,21 +3638,32 @@ def _watch_estimate_change(symbol, current, revisions, threshold):
         except (OSError, json.JSONDecodeError):
             snaps = []
     prior = snaps[-1] if snaps else None
-    value = fin_ext._consensus_number(current)
-    if value is not None:
-        snaps.append({"asof": now_utc(), "value": value})
+    moves = fin_ext.consensus_moves(
+        current,
+        revisions,
+        None if prior is None else prior.get("values"),
+        None if prior is None else prior.get("asof"),
+        threshold,
+    )
+    values = {f"{row['metric']}:{row['period']}": row["current"] for row in moves.get("lines") or [] if row.get("current") is not None}
+    if not moves.get("lines"):
+        moves = fin_ext.estimate_change(
+            fin_ext._consensus_number(current),
+            None if prior is None else prior.get("value"),
+            revisions,
+            None if prior is None else prior.get("asof"),
+            threshold,
+        )
+        if moves.get("current") is not None:
+            values = {"eps:current_quarter": moves["current"]}
+    if values:
+        snaps.append({"asof": now_utc(), "value": values.get("eps:current_quarter"), "values": values})
         snaps = snaps[-8:]
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
         tmp.write_text(json.dumps({"snapshots": snaps}))
         os.replace(tmp, path)
-    return fin_ext.estimate_change(
-        value,
-        None if prior is None else prior.get("value"),
-        revisions,
-        None if prior is None else prior.get("asof"),
-        threshold,
-    )
+    return moves
 
 
 def _watch_earnings_date(ticker):
@@ -3679,8 +3720,14 @@ def _watch_one(symbol, since, move_pct, notes, filings_cap=60, no_cache=False, e
         row["error"] = filing_error or price_error or "unknown ticker"
     if row["filings_capped"]:
         row["flags"].append(f"filings cap {filings_cap} hit")
-    if (row.get("estimate_change") or {}).get("flag"):
-        row["flags"].append(f"estimate move {row['estimate_change'].get('delta_pct')}%")
+    change = row.get("estimate_change") or {}
+    flagged_estimates = [item for item in change.get("lines") or [] if item.get("flag")]
+    if flagged_estimates:
+        row["flags"].append("estimate move " + ", ".join(
+            f"{item['metric']} {item['period']} {item['delta_pct']}%" for item in flagged_estimates
+        ))
+    elif change.get("flag"):
+        row["flags"].append(f"estimate move {change.get('delta_pct')}%")
     row["flags"].extend(fin_ext.flag_watch_row(row, move_pct))
     return row
 
@@ -3706,7 +3753,7 @@ def cmd_watchlist(a, R):
     ok = any(row["price_move_pct"] is not None or row["filings"] or row["form4_count"] for row in rows)
     R.out.update(ok=ok, source="yahoo+sec_edgar", source_url=None, retrieved_at_utc=now_utc(),
                  data={"since": since.isoformat(), "move_pct": a.move_pct, "filings_cap": cap, "rows": rows, "flagged": flagged})
-    R.out["notes"].append("Filings are sequential EDGAR requests and include both SC 13D/G and SCHEDULE 13D/G. estimate_change uses the previous cached scan when one exists, otherwise Yahoo revision fields, and names which. An unknown ticker is an error row. A flag is a price move at or beyond --move-pct, a new 8-K, 10-Q, 10-K, or 13D/G, a Form 4, or the filings cap.")
+    R.out["notes"].append("Filings are sequential EDGAR requests and include 13D/13G under both the current SCHEDULE 13D/13G names and the older SC 13D/13G names. estimate_change prefers the Yahoo 7/30/90-day consensus trend for current and next quarter and for this year and next year EPS and revenue, and names that baseline; a prior scan is the fallback. An unknown ticker is an error row. A flag is a price move at or beyond --move-pct, a new 8-K, 10-Q, 10-K, or 13D/13G, a Form 4, an estimate move, or the filings cap.")
 
 
 def cmd_cache(a, R):

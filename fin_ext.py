@@ -52,7 +52,16 @@ TIE_CONCEPTS = {
 CREDIT_CONCEPTS = {
     "long_term_debt": ["LongTermDebtNoncurrent", "LongTermDebt"],
     "current_debt": ["LongTermDebtCurrent", "DebtCurrent"],
-    "interest_expense": ["InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt", "InterestPaidNet", "InterestExpenseBorrowings", "InterestAndDebtExpense"],
+    "interest_expense": [
+        "InterestExpense",
+        "InterestExpenseNonoperating",
+        "InterestExpenseDebt",
+        "InterestAndDebtExpense",
+        "InterestExpenseNet",
+        "InterestExpenseBorrowings",
+        "FinanceCosts",
+        "InterestPaidNet",
+    ],
     "commercial_paper": ["CommercialPaper"],
     "short_term_borrowings": ["ShortTermBorrowings"],
     "marketable_current": ["MarketableSecuritiesCurrent", "AvailableForSaleSecuritiesCurrent"],
@@ -752,8 +761,35 @@ def extract_section(text, section, form="10-Q"):
     return found.get("text")
 
 
+_HEADING_LINE = re.compile(
+    r"(?i)^(item\s+\d+[a-z]?\.?(?:\s+\S+){0,8}|note\s+\d+[a-z]?\.?(?:\s+\S+){0,8}|(?:summary of )?significant accounting policies|segment information(?: and geographic data)?|reportable segments?)$"
+)
+
+
+def _is_heading_line(line):
+    text = (line or "").strip()
+    if not text or len(text) > 120:
+        return False
+    return bool(_HEADING_LINE.match(text))
+
+
 def paragraphs(text):
-    return [p.strip() for p in re.split(r"\n\s*\n", text or "") if len(p.strip()) > 40]
+    """Blank lines separate paragraphs. A heading line is its own block, not glued to the body."""
+    blocks = []
+    for chunk in re.split(r"\n\s*\n", text or ""):
+        lines = [line.strip() for line in chunk.split("\n") if line.strip()]
+        body = []
+        for line in lines:
+            if _is_heading_line(line):
+                if body:
+                    blocks.append(" ".join(body))
+                    body = []
+                blocks.append(line)
+            else:
+                body.append(line)
+        if body:
+            blocks.append(" ".join(body))
+    return [block for block in blocks if _is_heading_line(block) or len(block) > 40]
 
 
 def paragraph_diff(old_text, new_text, limit=30):
@@ -826,7 +862,10 @@ def credit_metrics(values, rate_shock_bps=None, floating_share=None, floating_so
     if ocf is not None and capex is not None:
         fcf = ocf - abs(capex)
     net_lev = None
-    if ebitda not in (None, 0) and debt is not None and cash is not None:
+    leverage_note = None
+    if debt_partial:
+        leverage_note = "net_leverage is null because debt_partial is true: the debt total is incomplete or does not reconcile to the maturity ladder within 10%, so it is not presented as a clean ratio."
+    elif ebitda not in (None, 0) and debt is not None and cash is not None:
         net_lev = round((debt - cash) / ebitda, 3)
     elif ebitda not in (None, 0) and debt is not None:
         net_lev = round(debt / ebitda, 3)
@@ -839,7 +878,10 @@ def credit_metrics(values, rate_shock_bps=None, floating_share=None, floating_so
     rate_shocks = []
     if shocks_in:
         maturity = values.get("maturity_next_12_months")
-        if floating_share is not None and debt is not None:
+        if debt_partial and floating_share is not None:
+            base = None
+            assumption = "Rate shock was not applied to total debt because debt_partial is true and that total is not a clean figure."
+        elif floating_share is not None and debt is not None:
             base = debt * float(floating_share)
             assumption = (
                 f"Rate shock reprices {float(floating_share):.0%} of total debt"
@@ -879,6 +921,7 @@ def credit_metrics(values, rate_shock_bps=None, floating_share=None, floating_so
         "ebitda": ebitda,
         "fcf": fcf,
         "net_leverage": net_lev,
+        "net_leverage_note": leverage_note,
         "interest_coverage": coverage,
         "interest_coverage_rate_shock": shocked,
         "rate_shocks": rate_shocks or None,
@@ -1094,6 +1137,96 @@ def ttm_on_ends(facts, names, ends):
     }, None
 
 
+_DEPOSIT_TOTALS = ("Deposits", "DepositsFromCustomers", "CustomerDeposits")
+_DEPOSIT_PARTS = ("BalancesOnDemandDepositsFromCustomers", "BalancesOnTermDepositsFromCustomers")
+
+
+def _latest_instant_end(facts, names):
+    rows = [row for row in concept_rows(facts, names) if row.get("end") and not row.get("start")]
+    if not rows:
+        return None
+    rows.sort(key=lambda row: (row["end"], row.get("filed") or ""), reverse=True)
+    return rows[0]["end"][:10]
+
+
+def _combined_deposits(facts, names, end):
+    totals = [name for name in names if name in _DEPOSIT_TOTALS] or list(_DEPOSIT_TOTALS)
+    row = first_fact_for_end(facts, totals, end)
+    if row:
+        return row
+    parts = []
+    for name in _DEPOSIT_PARTS:
+        part = first_fact_for_end(facts, [name], end)
+        if part:
+            parts.append(part)
+    if not parts:
+        return first_fact_for_end(facts, names, end)
+    if len(parts) == 1:
+        one = dict(parts[0])
+        one["partial"] = True
+        return one
+    return {
+        "concept": "+".join(part["concept"] for part in parts),
+        "taxonomy": parts[0].get("taxonomy"),
+        "unit": parts[0].get("unit"),
+        "val": sum(float(part["val"]) for part in parts),
+        "end": parts[0].get("end"),
+        "form": parts[0].get("form"),
+        "filed": max((part.get("filed") or "") for part in parts),
+        "accn": parts[0].get("accn"),
+        "fp": parts[0].get("fp"),
+    }
+
+
+def _derived_net_interest(facts, end):
+    revenue = first_fact_for_end(facts, ["RevenueFromInterest"], end)
+    cost = first_fact_for_end(facts, ["InterestExpense"], end)
+    if not revenue or not cost:
+        return None
+    if (revenue.get("start") or "")[:10] != (cost.get("start") or "")[:10]:
+        return None
+    return {
+        "concept": "RevenueFromInterest-InterestExpense",
+        "taxonomy": revenue.get("taxonomy"),
+        "unit": revenue.get("unit"),
+        "val": float(revenue["val"]) - float(cost["val"]),
+        "end": revenue.get("end"),
+        "start": revenue.get("start"),
+        "form": revenue.get("form"),
+        "filed": revenue.get("filed"),
+        "accn": revenue.get("accn"),
+        "derived": True,
+    }
+
+
+def bank_lines(facts, concepts, end):
+    """Bank lines for one period. If that period has no assets, use the latest tagged instant and say so."""
+    concepts = concepts or {}
+    asset_names = concepts.get("total_assets") or ["Assets"]
+    used = (end or "")[:10] or None
+    shifted = False
+    if used and first_fact_for_end(facts, asset_names, used) is None:
+        alt = _latest_instant_end(facts, asset_names)
+        if alt and alt != used:
+            used = alt
+            shifted = True
+    out = {}
+    missing = []
+    for key, names in concepts.items():
+        if not used:
+            row = None
+        elif key == "deposits":
+            row = _combined_deposits(facts, names, used)
+        elif key == "net_interest_income":
+            row = first_fact_for_end(facts, names, used) or _derived_net_interest(facts, used)
+        else:
+            row = first_fact_for_end(facts, names, used)
+        out[key] = row
+        if row is None:
+            missing.append(key)
+    return out, missing, used, shifted
+
+
 def latest_report_period(sub):
     """Period of report on the newest 10-Q or 10-K, not a comparative column inside it."""
     rec = ((sub or {}).get("filings") or {}).get("recent") or {}
@@ -1171,6 +1304,102 @@ def _consensus_number(payload):
             if found is not None:
                 return found
     return None
+
+
+_ESTIMATE_PERIODS = (
+    (("current qtr", "currentqtr", "currentq", "0q", "current quarter"), "current_quarter"),
+    (("next qtr", "nextqtr", "nextq", "+1q", "next quarter"), "next_quarter"),
+    (("current year", "currentyear", "currenty", "0y", "current fy"), "current_year"),
+    (("next year", "nextyear", "nexty", "+1y", "next fy"), "next_year"),
+)
+
+
+def _norm_key(key):
+    return re.sub(r"[^a-z0-9+]", "", str(key).lower())
+
+
+def _table_cell(table, period_names, value_names):
+    if not isinstance(table, dict):
+        return None
+    periods = {_norm_key(name) for name in period_names}
+    values = {_norm_key(name) for name in value_names}
+
+    def number(val):
+        return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+
+    for key, val in table.items():
+        if _norm_key(key) in values and isinstance(val, dict):
+            for sub, subval in val.items():
+                if _norm_key(sub) in periods:
+                    found = number(subval)
+                    if found is not None:
+                        return found
+    for key, val in table.items():
+        if _norm_key(key) in periods and isinstance(val, dict):
+            for sub, subval in val.items():
+                if _norm_key(sub) in values:
+                    found = number(subval)
+                    if found is not None:
+                        return found
+    return None
+
+
+def consensus_moves(estimates, revisions=None, prior_values=None, prior_asof=None, threshold=3.0):
+    """EPS and revenue for this quarter, next quarter, this year and next year.
+
+    The baseline is the Yahoo 30-day trend when present, else 7-day, else 90-day.
+    A stored scan is used only for the current-quarter line when no trend exists.
+    """
+    estimates = estimates or {}
+    revisions = revisions or {}
+    prior_values = prior_values or {}
+    lines = []
+    specs = (
+        ("eps", estimates.get("earnings_estimate"), revisions.get("eps_trend")),
+        ("revenue", estimates.get("revenue_estimate"), None),
+    )
+    for metric, table, trend in specs:
+        for aliases, period in _ESTIMATE_PERIODS:
+            current = _table_cell(table, aliases, ("avg. estimate", "avg", "average", "mean", "current"))
+            baseline = None
+            source = None
+            if isinstance(trend, dict):
+                for names, label in ((("30daysago",), "yahoo_trend_30d"), (("7daysago",), "yahoo_trend_7d"), (("90daysago",), "yahoo_trend_90d")):
+                    baseline = _table_cell(trend, aliases, names)
+                    if baseline is not None:
+                        source = label
+                        break
+            if baseline is None and period == "current_quarter":
+                baseline = prior_values.get(f"{metric}:{period}")
+                if baseline is not None:
+                    source = "cached_scan"
+            if current is None:
+                continue
+            delta = None
+            flag = False
+            if baseline not in (None, 0):
+                delta = round((float(current) - float(baseline)) / abs(float(baseline)) * 100.0, 2)
+                flag = abs(delta) >= float(threshold)
+            lines.append({
+                "metric": metric,
+                "period": period,
+                "current": current,
+                "baseline": baseline,
+                "baseline_source": source,
+                "delta_pct": delta,
+                "flag": flag,
+            })
+    primary = next((row for row in lines if row["metric"] == "eps" and row["period"] == "current_quarter"), None)
+    return {
+        "source": None if primary is None else primary.get("baseline_source"),
+        "baseline": None if primary is None else primary.get("baseline_source"),
+        "lines": lines,
+        "prior_asof": prior_asof if any(row.get("baseline_source") == "cached_scan" for row in lines) else None,
+        "current": None if primary is None else primary.get("current"),
+        "prior": None if primary is None else primary.get("baseline"),
+        "delta_pct": None if primary is None else primary.get("delta_pct"),
+        "flag": any(row.get("flag") for row in lines),
+    }
 
 
 def estimate_change(current, prior, revisions=None, prior_asof=None, threshold=3.0):

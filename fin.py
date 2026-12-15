@@ -4,9 +4,9 @@
 Sources (only these): Yahoo Finance (yfinance, no key), Google Finance (public quote
 pages, scraped, no key), Alpha Vantage (ALPHAVANTAGE_API_KEY), Finnhub (FINNHUB_API_KEY),
 SEC EDGAR (no key, needs SEC_USER_AGENT contact string), SEDAR+ (public website, no key;
-Canadian issuers that are not SEC registrants). SEDAR+ has no public API. This client
-makes one identifiable request and stops if the site returns a block page or captcha.
-It does not bypass either.
+Canadian issuers that are not SEC registrants), FRED (public CSV, no key), and the Bank
+of Canada Valet API (no key). SEDAR+ has no public API. This client makes one identifiable
+request and stops if the site returns a block page or captcha. It does not bypass either.
 
 `constituents` reads an index registry and resolves members from the registry's
 Wikipedia table, then its fallback (Slickcharts, SPDR holdings XLSX, iShares Canada
@@ -21,11 +21,12 @@ matplotlib is optional and imported only for that command. `--from TICKER` build
 draft spec from the financials command; the chart footer keeps that source note.
 
 Every command prints one JSON object to stdout:
-  {command, symbol, ok, source, source_url, retrieved_at_utc, data, attempts:[...], notes:[...]}
+  {command, symbol, ok, source, source_url, retrieved_at_utc, data, attempts:[...], notes:[...], cache:{hit, as_of_utc, age_seconds}}
 `attempts` records every source tried, in order, with status ok|skipped|empty|error.
 Exit code 0 when a source answered, 2 when none did. It never raises on a missing key.
 """
-import argparse, csv, datetime as dt, html as htmllib, io, json, math, os, re, sys, threading, time
+import argparse, csv, datetime as dt, hashlib, html as htmllib, io, json, math, os, re, sys, threading, time
+import fin_ext
 import income_sankey
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -37,7 +38,7 @@ except ImportError:  # pragma: no cover
     print(json.dumps({"ok": False, "error": "pip install --user requests yfinance"}))
     sys.exit(2)
 
-__version__ = "1.4.2"
+__version__ = "1.5.0"
 VERSION = __version__
 AV_KEY = os.environ.get("ALPHAVANTAGE_API_KEY", "").strip()
 FH_KEY = os.environ.get("FINNHUB_API_KEY", "").strip()
@@ -198,10 +199,10 @@ def sec_get(url, as_json=True):
         time.sleep(wait)
     _last_sec[0] = time.time()
     r = requests.get(url, headers={"User-Agent": SEC_UA, "Accept-Encoding": "gzip, deflate"}, timeout=TIMEOUT)
-    if r.status_code == 403:
-        raise Skip("SEC returned 403: set SEC_USER_AGENT to 'Your Name your@email' (SEC fair-access policy)")
     if r.status_code == 404:
         raise Empty(f"404 {url}")
+    if fin_ext.blocked_response(r.status_code, r.text):
+        raise Skip("SEC returned a block page, 403, or 406. This source stops; it is not retried under another identity.")
     r.raise_for_status()
     return r.json() if as_json else r.text
 
@@ -507,6 +508,102 @@ class Runner:
         return 0 if self.out["ok"] else 2
 
 
+CACHE_TTL = {
+    "quote": 15 * 60,
+    "financials": 24 * 3600,
+    "facts": 24 * 3600,
+    "tie": 24 * 3600,
+    "filings": 3600,
+    "filing-diff": 3600,
+    "insider": 3600,
+    "13f": 6 * 3600,
+    "macro": 6 * 3600,
+    "credit": 24 * 3600,
+    "watchlist scan": 15 * 60,
+}
+UNCACHED = {"cache stats", "cache clear", "doctor", "chart income-sankey"}
+
+
+def _cache_identity(command, args):
+    raw = {"command": command}
+    for key, val in vars(args).items():
+        if key in {"fn", "no_cache", "max_age"} or val in (None, False, []):
+            continue
+        raw[key] = val
+    return raw
+
+
+def _cache_file(identity):
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
+    return CACHE / "responses" / f"{key}.json"
+
+
+def cache_read(identity, max_age):
+    path = _cache_file(identity)
+    if not path.exists():
+        return None
+    try:
+        stored = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    as_of = stored.get("retrieved_at_utc")
+    if not as_of:
+        return None
+    age = time.time() - dt.datetime.fromisoformat(as_of).replace(tzinfo=dt.timezone.utc).timestamp()
+    if age > max_age:
+        return None
+    stored["cache"] = {"hit": True, "as_of_utc": as_of, "age_seconds": int(age)}
+    return stored
+
+
+def cache_write(identity, out):
+    path = _cache_file(identity)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = {k: v for k, v in out.items() if k != "cache"}
+    path.write_text(json.dumps(body, default=str))
+
+
+def cache_stats():
+    root = CACHE / "responses"
+    files = list(root.glob("*.json")) if root.exists() else []
+    return {"dir": str(CACHE), "files": len(files), "bytes": sum(p.stat().st_size for p in files)}
+
+
+def cache_clear():
+    root = CACHE / "responses"
+    n = 0
+    if root.exists():
+        for path in root.glob("*.json"):
+            path.unlink()
+            n += 1
+    return {"dir": str(CACHE), "removed": n}
+
+
+def public_get(url, timeout=20):
+    r = requests.get(url, headers={"User-Agent": f"fin.py/{__version__} (research; public data)", "Accept": "text/csv, application/json"}, timeout=timeout)
+    if fin_ext.blocked_response(r.status_code, r.text):
+        raise Skip(f"blocked ({r.status_code})")
+    if r.status_code != 200:
+        raise Skip(f"HTTP {r.status_code}")
+    return r
+
+
+def mark_cache(out, *, hit, as_of, command):
+    if as_of is None:
+        age = 0
+        as_of = out.get("retrieved_at_utc")
+    else:
+        age = int(time.time() - dt.datetime.fromisoformat(as_of).replace(tzinfo=dt.timezone.utc).timestamp())
+    out["cache"] = {"hit": hit, "as_of_utc": as_of, "age_seconds": max(age, 0)}
+    if command == "quote" and as_of and fin_ext.trading_days_between(as_of, dt.datetime.now(dt.timezone.utc)) > 1:
+        out["stale"] = True
+        note = "stale: true; quote data is older than one trading day"
+        notes = out.setdefault("notes", [])
+        if note not in notes:
+            notes.append(note)
+    return out
+
+
 def pick_sources(args, default):
     if getattr(args, "source", None):
         wanted = [s.strip().lower() for s in args.source.split(",")]
@@ -668,9 +765,12 @@ def cmd_facts(a, R):
                 for v in arr:
                     if a.forms and v.get("form") not in a.forms.split(","):
                         continue
-                    vals.append({"unit": unit, **{k: v.get(k) for k in ("val", "start", "end", "fy", "fp", "form", "filed", "accn", "frame")}})
+                    row = {"unit": unit, **{k: v.get(k) for k in ("val", "start", "end", "fy", "fp", "form", "filed", "accn", "frame")}}
+                    row["filing_url"] = fin_ext.filing_index_url(cik, v.get("accn"))
+                    vals.append(row)
             vals.sort(key=lambda v: (v["end"] or "", v["filed"] or ""), reverse=True)
-            res["concepts"][c] = {"taxonomy": tx, "label": f.get("label"), "values": vals[: a.limit]}
+            kept = vals[: a.limit]
+            res["concepts"][c] = {"taxonomy": tx, "label": f.get("label"), "values": kept, "by_period": fin_ext.group_by_period(kept)}
         return res, url
 
     R.try_sources([("sec_edgar", edgar)])
@@ -973,8 +1073,8 @@ def cmd_search(a, R):
         if a.start or a.end:
             params.update(dateRange="custom", startdt=a.start or "2001-01-01", enddt=a.end or str(dt.date.today()))
         r = requests.get("https://efts.sec.gov/LATEST/search-index", params=params, headers={"User-Agent": SEC_UA}, timeout=TIMEOUT)
-        if r.status_code == 403:
-            raise Skip("SEC 403: set SEC_USER_AGENT")
+        if fin_ext.blocked_response(r.status_code, r.text):
+            raise Skip("SEC full-text search returned a block page, 403, or 406. Not retried under another identity.")
         r.raise_for_status()
         j = r.json()
         hits = []
@@ -990,27 +1090,94 @@ def cmd_search(a, R):
     R.try_sources([("sec_edgar_fulltext", edgar)])
 
 
+def _fiscal_year_end_month(ticker):
+    try:
+        raw = (ticker.info or {}).get("lastFiscalYearEnd")
+    except Exception:
+        return None
+    if isinstance(raw, (int, float)) and raw > 10000:
+        return dt.datetime.fromtimestamp(int(raw), dt.timezone.utc).month
+    return None
+
+
+def _transcript_quarters(symbol, notes):
+    """Up to two YYYYQn labels from Yahoo earnings dates. Empty when none qualify."""
+    try:
+        ticker = yf_ticker(symbol)
+        frame = ticker.get_earnings_dates(limit=16)
+    except Exception as exc:
+        notes.append(f"Yahoo earnings dates were not available ({type(exc).__name__}). Pass --quarter YYYYQn.")
+        return []
+    if frame is None or getattr(frame, "empty", True):
+        notes.append("Yahoo earnings dates were empty. Pass --quarter YYYYQn.")
+        return []
+    work = frame.reset_index()
+    work.columns = [str(col) for col in work.columns]
+    fye = _fiscal_year_end_month(ticker)
+    assumed_december = fye is None
+    today = dt.datetime.now(ET).date()
+    try:
+        records = work.to_dict(orient="records")
+    except Exception as exc:
+        notes.append(f"Yahoo earnings dates could not be read ({type(exc).__name__}).")
+        return []
+    picked = fin_ext.reported_quarter_candidates(records, today, fye or 12)
+    if picked and assumed_december:
+        notes.append("Fiscal year end was not on the Yahoo profile, so the quarter label uses a December year end.")
+    return picked
+
+
 def cmd_transcripts(a, R):
     s = a.symbol
+    picked = []
+    if not a.quarter:
+        picked = _transcript_quarters(s, R.out["notes"])
+        if picked:
+            first = picked[0]
+            R.out["notes"].append(
+                f"Resolved quarter {first['quarter']} from the latest Yahoo earnings date with reported EPS ({first['date']})."
+            )
+        elif not any("Yahoo earnings" in note or "Fiscal year end" in note for note in R.out["notes"]):
+            R.out["notes"].append("No past Yahoo earnings date had a reported EPS. Pass --quarter YYYYQn.")
 
     def alphav():
-        if not a.quarter:
-            raise Skip("Alpha Vantage needs --quarter YYYYQn")
-        j, url = av_data("EARNINGS_CALL_TRANSCRIPT", symbol=av_symbol(s), quarter=a.quarter)
-        tr = j.get("transcript") or []
-        if not tr:
-            raise Empty("no transcript for that quarter")
-        txt = "\n\n".join(f"{t.get('speaker')} ({t.get('title')}): {t.get('content')}" for t in tr)
-        out = {"quarter": a.quarter, "segments": len(tr), "chars_total": len(txt)}
-        if a.grep:
-            pat = re.compile(a.grep, re.I)
-            out["matches"] = [f"{t.get('speaker')}: {t.get('content')[:1500]}" for t in tr if pat.search(t.get("content") or "")]
+        if a.quarter:
+            use = [a.quarter]
         else:
-            out["text"] = txt[a.offset: a.offset + a.max_chars]
-            out["truncated"] = len(txt) > a.offset + a.max_chars
-        if a.save:
-            Path(a.save).write_text(txt); out["saved_to"] = a.save
-        return out, url
+            use = [row["quarter"] for row in picked][:2]
+        if not use:
+            raise Skip("Alpha Vantage needs --quarter YYYYQn")
+        for i, quarter in enumerate(use):
+            try:
+                j, url = av_data("EARNINGS_CALL_TRANSCRIPT", symbol=av_symbol(s), quarter=quarter)
+            except Empty:
+                j, url = None, None
+            except Skip as exc:
+                msg = str(exc).lower()
+                if a.quarter or i > 0 or any(bit in msg for bit in ("not set", "rate", "limit", "premium", "call frequency")):
+                    raise
+                j, url = None, None
+            tr = j.get("transcript") if isinstance(j, dict) else None
+            if not tr:
+                if i == 0 and len(use) > 1:
+                    prior = picked[1]["date"] if len(picked) > 1 else ""
+                    R.out["notes"].append(
+                        f"{quarter} returned no transcript; trying {use[1]} from the prior reported earnings date ({prior})."
+                    )
+                    continue
+                raise Empty(f"no transcript for {quarter}")
+            txt = "\n\n".join(f"{row.get('speaker')} ({row.get('title')}): {row.get('content')}" for row in tr)
+            out = {"quarter": quarter, "segments": len(tr), "chars_total": len(txt)}
+            if a.grep:
+                pat = re.compile(a.grep, re.I)
+                out["matches"] = [f"{row.get('speaker')}: {row.get('content')[:1500]}" for row in tr if pat.search(row.get("content") or "")]
+            else:
+                out["text"] = txt[a.offset: a.offset + a.max_chars]
+                out["truncated"] = len(txt) > a.offset + a.max_chars
+            if a.save:
+                Path(a.save).write_text(txt)
+                out["saved_to"] = a.save
+            return out, url
 
     def finnhub():
         j, url = fh("stock/transcripts/list", symbol=s)  # premium on Finnhub; usually 403 on free keys
@@ -2830,6 +2997,484 @@ def cmd_chart_income_sankey(a, R):
     })
 
 
+def _companyfacts(symbol, notes):
+    cik, _tk, _name = resolve_cik(symbol, notes)
+    url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
+    return cik, sec_get(url), url
+
+
+def _submissions(symbol, notes):
+    cik, _tk, name = resolve_cik(symbol, notes)
+    url = f"https://data.sec.gov/submissions/CIK{cik}.json"
+    return cik, name, sec_get(url), url
+
+
+def _listed(symbol, notes, forms, limit):
+    cik, name, sub, url = _submissions(symbol, notes)
+    rows = []
+    _collect(sub.get("filings", {}).get("recent", {}), [f.upper() for f in forms] if forms else None, rows, cik, limit)
+    return cik, name, sub, rows, url
+
+
+def _main_filing_html(names, primary=None):
+    """Prefer the submission's primary document over exhibits and XBRL report shards."""
+    if primary:
+        for name in names:
+            if name == primary or name.endswith("/" + primary):
+                return name
+    htmls = []
+    for name in names:
+        low = name.lower()
+        base = low.rsplit("/", 1)[-1]
+        if not base.endswith((".htm", ".html")) or "index" in base:
+            continue
+        if base.startswith("r") and base[1:].split(".", 1)[0].isdigit():
+            continue
+        if "exhibit" in base or base.startswith("ex") and base[2:3].isdigit():
+            continue
+        htmls.append(name)
+    return htmls[0] if htmls else None
+
+
+def _filing_text(cik, accn, primary=None):
+    base, names = _filing_index(cik, accn)
+    doc = _main_filing_html(names, primary)
+    if not doc:
+        raise Empty(f"no HTML document in {accn}")
+    raw = sec_get(f"{base}/{doc}", as_json=False)
+    return doc, html_to_text(raw), f"{base}/{doc}", names
+
+
+def _xml_in_filing(cik, accn, picker):
+    base, names = _filing_index(cik, accn)
+    name = picker(names)
+    if not name:
+        return None, names, base
+    return sec_get(f"{base}/{name}", as_json=False), names, f"{base}/{name}"
+
+
+def cmd_tie(a, R):
+    def edgar():
+        cik, facts_doc, url = _companyfacts(a.symbol, R.out["notes"])
+        facts = facts_doc.get("facts") or {}
+        forms = {"10-K", "10-Q", "20-F", "40-F"}
+        rev_rows = fin_ext.concept_rows(facts, fin_ext.TIE_CONCEPTS["revenue"], forms)
+        anchor = fin_ext.select_period_row(rev_rows, a.period)
+        if not anchor:
+            raise Empty(f"no revenue fact for period {a.period}")
+        locked = f"FY{anchor.get('fy')}" if (anchor.get("fp") or "").upper() == "FY" else f"{anchor.get('fp')}-{anchor.get('fy')}"
+        fin_ext.attach_filing_links(cik, [anchor])
+        period = {k: anchor.get(k) for k in ("end", "fy", "fp", "form", "filed", "accn", "filing_url")}
+        annual = (anchor.get("fp") or "").upper() == "FY"
+        yahoo_row, yahoo_url = {}, None
+        try:
+            t = yf_ticker(a.symbol)
+            df = t.income_stmt if annual else t.quarterly_income_stmt
+            yahoo_row = fin_ext.match_yahoo_column(fin_ext.dataframe_columns(df), anchor.get("end")) or {}
+            yahoo_url = y_url(a.symbol, "financials")
+        except Exception as exc:
+            R.out["notes"].append(f"Yahoo financials were not available ({type(exc).__name__}).")
+        lines = []
+        for key, names in fin_ext.TIE_CONCEPTS.items():
+            rows = fin_ext.concept_rows(facts, names, forms)
+            row = fin_ext.select_period_row(rows, locked)
+            if row:
+                fin_ext.attach_filing_links(cik, [row])
+            pair = fin_ext.compare_pair(None if row is None else row.get("val"), fin_ext.yahoo_line(yahoo_row, fin_ext.YAHOO_LINES[key]), key)
+            pair["edgar_detail"] = row
+            pair["yahoo_column_date"] = None
+            lines.append(pair)
+        missing = [row["line"] for row in lines if row["yahoo"] is None]
+        if missing:
+            R.out["notes"].append("Yahoo financials had no value for " + ", ".join(missing) + ".")
+        return {
+            "entity": facts_doc.get("entityName"), "cik": cik, "period_requested": a.period,
+            "period": period, "lines": lines, "yahoo_url": yahoo_url,
+        }, url
+
+    R.try_sources([("sec_edgar", edgar)])
+    R.out["notes"].append("Filing figures win when the absolute gap is over 2%. Yahoo statements are normalized and can use a period end a few days away.")
+
+
+def cmd_insider(a, R):
+    def edgar():
+        cik, name, _sub, rows, url = _listed(a.symbol, R.out["notes"], ["4", "4/A"], 80)
+        cutoff = (dt.date.today() - dt.timedelta(days=a.days)).isoformat()
+        rows = [r for r in rows if (r.get("filed") or "") >= cutoff]
+        parsed = []
+        skipped = 0
+        for row in rows[:25]:
+            xml, _names, link = _xml_in_filing(cik, row["accession"], _pick_form4_xml)
+            if not xml:
+                skipped += 1
+                continue
+            try:
+                body = fin_ext.parse_form4(xml)
+            except Exception:
+                skipped += 1
+                continue
+            for txn in body["transactions"]:
+                txn["accession"] = row["accession"]
+                txn["filed"] = row["filed"]
+                txn["link"] = row["url"]
+            parsed.append({**body, "filed": row["filed"], "accession": row["accession"], "link": link or row["url"]})
+        flat = [t for p in parsed for t in p["transactions"]]
+        if not parsed and not rows:
+            raise Empty(f"no Form 4 in the last {a.days} days")
+        return {
+            "entity": name, "cik": cik, "days": a.days,
+            "filings": parsed, "transactions": flat, "summary": fin_ext.summarize_insider(flat),
+            "filings_in_window": len(rows), "unparsed": skipped,
+        }, url
+
+    R.try_sources([("sec_edgar", edgar)])
+    R.out["notes"].append("Open-market codes are P (purchase) and S (sale). A and G are grants. M and X are exercises. Counts and dollars in the summary keep those groups apart.")
+
+
+def _pick_form4_xml(names):
+    xmls = [n for n in names if n.lower().endswith(".xml")]
+    for n in xmls:
+        low = n.lower()
+        if "primary_doc" in low:
+            continue
+        if low.endswith("ownership.xml") or "form4" in low or low.endswith("wf-form4.xml"):
+            return n
+    rest = [n for n in xmls if "primary_doc" not in n.lower()]
+    return rest[0] if rest else (xmls[0] if xmls else None)
+
+
+def _pick_13f_xml(names):
+    for n in names:
+        low = n.lower()
+        if low.endswith(".xml") and "infotable" in low:
+            return n
+    for n in names:
+        low = n.lower()
+        if low.endswith(".xml") and "primary_doc" not in low:
+            return n
+    return None
+
+
+def cmd_13f(a, R):
+    if a.filer:
+        def edgar():
+            cik, _tk, name = resolve_cik(str(a.filer).strip(), R.out["notes"])
+            _cik, entity, sub, rows, url = _listed(str(a.filer).strip(), R.out["notes"], ["13F-HR", "13F-HR/A"], max(a.quarters, 1) + 2)
+            rows = [r for r in rows if str(r["form"]).upper().startswith("13F-HR")][: max(a.quarters, 1)]
+            tables = []
+            for row in rows:
+                xml, _names, link = _xml_in_filing(cik, row["accession"], _pick_13f_xml)
+                holdings = []
+                if xml:
+                    try:
+                        holdings = fin_ext.parse_13f_infotable(xml)
+                    except Exception:
+                        R.out["notes"].append(f"Could not parse the information table in {row['accession']}.")
+                tables.append({**row, "link": link or row["url"], "holdings": holdings[: a.limit]})
+            if len(tables) < 1:
+                raise Empty("no 13F-HR filings")
+            current = tables[0]["holdings"]
+            prior = tables[1]["holdings"] if len(tables) > 1 else []
+            return {
+                "filer": entity or name, "cik": cik, "quarters": a.quarters,
+                "filings": [{k: t[k] for k in ("form", "filed", "period", "accession", "link")} for t in tables[: a.quarters]],
+                "top_positions": fin_ext.holdings_changes(current, prior)[: a.limit],
+            }, url
+        R.try_sources([("sec_edgar", edgar)])
+    else:
+        if not a.symbol:
+            R.out["notes"].append("Pass a ticker or --filer CIK.")
+            return
+        def yahoo():
+            t = yf_ticker(a.symbol)
+            out = {"ticker": a.symbol, "holders": {}}
+            for key in ("institutional_holders", "mutualfund_holders"):
+                try:
+                    frame = getattr(t, key)
+                    if frame is not None and not frame.empty:
+                        out["holders"][key] = frame.head(a.limit).to_dict(orient="records")
+                except Exception:
+                    pass
+            cusip = None
+            try:
+                cusip = (t.info or {}).get("cusip") or (t.info or {}).get("cusipNumber")
+            except Exception:
+                cusip = None
+            out["cusip"] = cusip
+            mentions = []
+            if cusip:
+                try:
+                    mentions = _cusip_13f_mentions(cusip, a.limit)
+                except Skip as exc:
+                    R.out["notes"].append(str(exc))
+            out["edgar_cusip_mentions"] = mentions
+            if not out["holders"] and not mentions:
+                raise Empty("no holder data")
+            return out, y_url(a.symbol, "holders")
+        R.try_sources([("yahoo", yahoo)])
+    R.out["notes"].append(
+        "13F-HR is filed by the manager, not the issuer, and can lag the quarter end by 45 days. "
+        "Smaller positions, some options, and confidential treatment are omitted. "
+        "An issuer lookup uses existing holder data and, when a CUSIP is known, EDGAR full-text mentions. It does not crawl every filer."
+    )
+
+
+def _cusip_13f_mentions(cusip, limit):
+    params = {"q": f'"{cusip}"', "forms": "13F-HR", "dateRange": "custom",
+              "startdt": (dt.date.today() - dt.timedelta(days=200)).isoformat(), "enddt": dt.date.today().isoformat()}
+    r = requests.get("https://efts.sec.gov/LATEST/search-index", params=params, headers={"User-Agent": SEC_UA}, timeout=TIMEOUT)
+    if fin_ext.blocked_response(r.status_code, r.text):
+        raise Skip("EDGAR full-text search blocked this CUSIP lookup. Not retried.")
+    if r.status_code != 200:
+        return []
+    hits = []
+    for h in (r.json().get("hits") or {}).get("hits") or []:
+        src = h.get("_source") or {}
+        hits.append({"entity": (src.get("display_names") or [None])[0], "form": src.get("form"), "filed": src.get("file_date"), "period": src.get("period_ending")})
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+def _macro_one(kind, series_id):
+    if kind == "fred":
+        url = fin_ext.FRED_CSV.format(series=series_id)
+        r = public_get(url)
+        return fin_ext.parse_fred_csv(r.text, series_id), r.url
+    url = fin_ext.BOC_OBS.format(series=series_id, n=500)
+    r = public_get(url)
+    return fin_ext.parse_boc_json(r.json(), series_id), r.url
+
+
+def cmd_macro(a, R):
+    preset = a.preset
+    wanted = []
+    if a.series:
+        for raw in a.series.split(","):
+            sid = raw.strip()
+            if not sid:
+                continue
+            kind = "boc" if re.fullmatch(r"V\d+", sid) or "." in sid else "fred"
+            wanted.append((kind, sid, sid))
+        preset = preset or "custom"
+    elif preset == "ca":
+        wanted = list(fin_ext.CA_PRESET)
+    elif preset == "curve":
+        wanted = [("fred", sid, sid) for sid in ("DGS3MO", "DGS2", "DGS10", "DGS30", "T10Y2Y")]
+    else:
+        preset = "us"
+        wanted = [("fred", sid, sid) for sid in fin_ext.US_PRESET]
+
+    def pull():
+        snaps, urls = {}, []
+        for kind, sid, label in wanted:
+            try:
+                rows, url = _macro_one(kind, sid)
+            except Skip as exc:
+                R.out["notes"].append(f"{sid}: {exc}")
+                continue
+            snap = fin_ext.series_snapshot(rows, cpi=sid in fin_ext.CPI_IDS or label == "cpi")
+            if not snap:
+                R.out["notes"].append(f"{sid}: no observations")
+                continue
+            snaps[label] = {"id": sid, "vendor": kind, **snap}
+            urls.append(url)
+        if not snaps:
+            raise Empty("no macro series returned")
+        if preset == "ca":
+            slope = fin_ext.curve_slope(snaps, "bond_10y", "bond_2y")
+        elif preset in {"us", "curve"}:
+            slope = fin_ext.curve_slope(snaps, "DGS10", "DGS2")
+        else:
+            slope = fin_ext.curve_slope(snaps, "DGS10", "DGS2")
+        return {"preset": preset, "series": snaps, "yield_curve_slope": slope}, (urls[0] if urls else None)
+
+    R.try_sources([("fred" if preset != "ca" else "bank_of_canada", pull)])
+    R.out["notes"].append("FRED and Bank of Canada series are public and need no key. Yield changes are level differences. CPI changes are percent. The slope is the 10-year yield minus the 2-year yield.")
+
+
+def _comparable_filing(rows, vs):
+    if not rows:
+        return None, None
+    current = rows[0]
+    if vs == "prior":
+        return current, rows[1] if len(rows) > 1 else None
+    try:
+        target = dt.date.fromisoformat(current.get("period") or current.get("filed")) - dt.timedelta(days=365)
+    except ValueError:
+        return current, None
+    best, best_days = None, 10**9
+    for row in rows[1:]:
+        try:
+            day = dt.date.fromisoformat(row.get("period") or row.get("filed"))
+        except ValueError:
+            continue
+        delta = abs((day - target).days)
+        if delta < best_days:
+            best, best_days = row, delta
+    return current, best if best is not None and best_days <= 45 else None
+
+
+def cmd_filing_diff(a, R):
+    def edgar():
+        form = a.form.upper()
+        cik, name, _sub, rows, url = _listed(a.symbol, R.out["notes"], [form], 40)
+        current, other = _comparable_filing(rows, a.vs)
+        if not current or not other:
+            raise Empty(f"need two {form} filings for --vs {a.vs}")
+        sections = [a.section] if a.section != "all" else ["risk", "mdna", "policies", "segments"]
+        left_doc, left_text, left_url, _ln = _filing_text(cik, other["accession"], other.get("primary_document"))
+        right_doc, right_text, right_url, _rn = _filing_text(cik, current["accession"], current.get("primary_document"))
+        diffs = {}
+        for section in sections:
+            old = fin_ext.extract_section(left_text, section)
+            new = fin_ext.extract_section(right_text, section)
+            if old is None or new is None:
+                missing = [side for side, text in (("prior", old), ("current", new)) if text is None]
+                R.out["notes"].append(f"Section {section} was not found in {', '.join(missing)}.")
+                diffs[section] = {"found": False}
+                continue
+            diffs[section] = {"found": True, **fin_ext.paragraph_diff(old, new)}
+        return {
+            "entity": name, "cik": cik, "form": form, "vs": a.vs,
+            "current": {**current, "document": right_doc, "document_url": right_url},
+            "compared_to": {**other, "document": left_doc, "document_url": left_url},
+            "sections": diffs,
+        }, url
+
+    R.try_sources([("sec_edgar", edgar)])
+    R.out["notes"].append("Section cuts are heuristic (heading text, then the next Item heading). Similarity is a paragraph ratio from 0 to 1. Changed means the best match is between 0.55 and 0.98.")
+
+
+def _fact_value(facts, names, picker, cik):
+    for name in names:
+        rows = fin_ext.concept_rows(facts, [name])
+        row = picker(rows)
+        if row and row.get("val") is not None:
+            fin_ext.attach_filing_links(cik, [row])
+            return row
+    return None
+
+
+def cmd_credit(a, R):
+    def edgar():
+        cik, facts_doc, url = _companyfacts(a.symbol, R.out["notes"])
+        facts = facts_doc.get("facts") or {}
+        picked = {}
+        for key, names in fin_ext.CREDIT_CONCEPTS.items():
+            picker = fin_ext.latest_annual if key in {"interest_expense", "ebit", "da", "ocf", "capex"} else fin_ext.latest_instant
+            picked[key] = _fact_value(facts, names, picker, cik)
+        maturities = {}
+        for label, concept in fin_ext.MATURITY_CONCEPTS:
+            if label == "thereafter_alt":
+                continue
+            names = [concept]
+            if label == "thereafter":
+                names.append("LongTermDebtMaturitiesRepaymentsOfPrincipalThereafter")
+            maturities[label] = _fact_value(facts, names, fin_ext.latest_annual, cik)
+        values = {key: None if row is None else row.get("val") for key, row in picked.items()}
+        values["maturity_next_12_months"] = None if maturities["next_12_months"] is None else maturities["next_12_months"].get("val")
+        metrics = fin_ext.credit_metrics(values, a.rate_shock)
+        if metrics.get("rate_shock_assumption"):
+            R.out["notes"].append(metrics["rate_shock_assumption"])
+        return {
+            "entity": facts_doc.get("entityName"), "cik": cik,
+            "lines": {key: row for key, row in picked.items()},
+            "maturities": maturities,
+            "metrics": metrics,
+        }, url
+
+    R.try_sources([("sec_edgar", edgar)])
+    R.out["notes"].append("Debt and cash are the latest balance-sheet instant. Income and cash-flow lines prefer the latest fiscal year. EBITDA is EBIT plus depreciation and amortization. FCF is operating cash flow minus the absolute value of capex. Net leverage is (total debt - cash and short-term investments) / EBITDA.")
+
+
+def _watch_estimates(ticker):
+    out = {}
+    for attr in ("earnings_estimate", "revenue_estimate"):
+        try:
+            frame = getattr(ticker, attr)
+        except Exception:
+            continue
+        if frame is None or getattr(frame, "empty", True):
+            continue
+        try:
+            out[attr] = json.loads(frame.head(4).to_json(date_format="iso"))
+        except Exception:
+            continue
+    return out or None
+
+
+def _watch_earnings_date(ticker):
+    try:
+        frame = ticker.get_earnings_dates(limit=8)
+    except Exception:
+        return None
+    if frame is None or getattr(frame, "empty", True):
+        return None
+    today = dt.date.today()
+    upcoming = []
+    for idx in frame.index:
+        day = idx.date() if hasattr(idx, "date") else None
+        if day and day >= today:
+            upcoming.append(day.isoformat())
+    return min(upcoming) if upcoming else None
+
+
+def _watch_one(symbol, since, move_pct, notes):
+    row = {"symbol": symbol, "price_move_pct": None, "filings": [], "form4_count": 0, "estimates": None, "next_earnings": None, "flags": []}
+    try:
+        t = yf_ticker(symbol)
+        hist = t.history(start=since.isoformat(), auto_adjust=True)
+        closes = []
+        if hist is not None and not hist.empty:
+            for idx, rec in hist.iterrows():
+                day = idx.date().isoformat() if hasattr(idx, "date") else str(idx)[:10]
+                closes.append((day, float(rec["Close"])))
+        row["price_move_pct"] = fin_ext.price_move(closes)
+        row["price_window"] = {"from": closes[0][0], "to": closes[-1][0]} if closes else None
+        row["estimates"] = _watch_estimates(t)
+        row["next_earnings"] = _watch_earnings_date(t)
+    except Exception as exc:
+        notes.append(f"{symbol} prices: {type(exc).__name__}")
+    try:
+        _cik, _name, _sub, filings, _url = _listed(symbol, notes, ["8-K", "8-K/A", "10-Q", "10-K", "SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A", "4", "4/A"], 60)
+        fresh = [f for f in filings if (f.get("filed") or "") >= since.isoformat()]
+        row["form4_count"] = sum(1 for f in fresh if str(f.get("form")).startswith("4"))
+        row["filings"] = [{k: f.get(k) for k in ("form", "filed", "accession", "items", "url")} for f in fresh if not str(f.get("form")).startswith("4")]
+    except (Skip, Empty) as exc:
+        notes.append(f"{symbol} filings: {exc}")
+    row["flags"] = fin_ext.flag_watch_row(row, move_pct)
+    return row
+
+
+def cmd_watchlist(a, R):
+    symbols = []
+    if getattr(a, "tickers", None):
+        symbols.extend(t.strip() for t in a.tickers.split(",") if t.strip())
+    if getattr(a, "file", None):
+        symbols.extend(ln.strip() for ln in Path(a.file).read_text().splitlines() if ln.strip() and not ln.startswith("#"))
+    if not symbols:
+        R.out["notes"].append("Pass tickers or --file.")
+        return
+    try:
+        days = fin_ext.parse_since(a.since)
+    except ValueError as exc:
+        R.out["notes"].append(str(exc))
+        return
+    since = dt.date.today() - dt.timedelta(days=days)
+    rows = [_watch_one(sym, since, a.move_pct, R.out["notes"]) for sym in symbols]
+    flagged = [{"symbol": row["symbol"], "flags": row["flags"]} for row in rows if row["flags"]]
+    ok = any(row["price_move_pct"] is not None or row["filings"] or row["form4_count"] for row in rows)
+    R.out.update(ok=ok, source="yahoo+sec_edgar", source_url=None, retrieved_at_utc=now_utc(),
+                 data={"since": since.isoformat(), "move_pct": a.move_pct, "rows": rows, "flagged": flagged})
+    R.out["notes"].append("Filings are sequential EDGAR requests. Estimate fields appear only when Yahoo returns them. A flag is a price move at or beyond --move-pct, or a new 8-K, 10-Q, 10-K, SC 13D/G, or Form 4.")
+
+
+def cmd_cache(a, R):
+    data = cache_clear() if a.cache_cmd == "clear" else cache_stats()
+    R.out.update(ok=True, source="local", retrieved_at_utc=now_utc(), data=data)
+
+
 def cmd_doctor(a, R):
     checks = {"version": __version__}
     try:
@@ -2870,17 +3515,31 @@ def cmd_doctor(a, R):
         "nasdaq_com": "not used",
     }
     checks["charting"] = income_sankey.charting_status()
+    checks["cache"] = {"dir": str(CACHE), "env": "FIN_CACHE_DIR", **cache_stats()}
+    checks["fred"] = _probe_public(fin_ext.FRED_CSV.format(series="DGS10"))
+    checks["bank_of_canada"] = _probe_public(fin_ext.BOC_OBS.format(series="V39079", n=1))
     R.out.update(ok=True, source="local", retrieved_at_utc=now_utc(), data=checks)
+
+
+def _probe_public(url):
+    try:
+        r = public_get(url, timeout=12)
+        return {"ok": True, "status": r.status_code, "url": url}
+    except Exception as exc:
+        return {"ok": False, "url": url, "error": f"{type(exc).__name__}: {exc}"[:240]}
 
 
 # ---------------------------------------------------------------- CLI
 def main(argv=None):
     p = argparse.ArgumentParser(prog="fin.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--version", action="version", version=f"fin.py {__version__}")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--no-cache", action="store_true", help="do not read or write the response cache")
+    common.add_argument("--max-age", type=int, help="maximum cache age in seconds; overrides the command default")
     sp = p.add_subparsers(dest="cmd", required=True)
 
     def add(name, fn, symbol=True, src=True, symbol_help=None, **kw):
-        q = sp.add_parser(name, **kw)
+        q = sp.add_parser(name, parents=[common], **kw)
         if symbol:
             q.add_argument("symbol", help=symbol_help or "Yahoo-style ticker (AAPL, RY.TO, CSU.TO), a Canadian company name, or an SEC CIK for EDGAR")
         if src:
@@ -2898,6 +3557,24 @@ def main(argv=None):
     q.add_argument("--concept", help="comma list, e.g. Revenues,RevenueFromContractWithCustomerExcludingAssessedTax,NetIncomeLoss")
     q.add_argument("--taxonomy", help="us-gaap | ifrs-full | dei"); q.add_argument("--forms", help="e.g. 10-K,10-Q")
     q.add_argument("--limit", type=int, default=12)
+    q = add("tie", cmd_tie, src=False, help="compare EDGAR XBRL revenue, net income, diluted EPS, and diluted shares with Yahoo")
+    q.add_argument("--period", default="latest", help="latest, FY2025, or Q3-2026")
+    q = add("insider", cmd_insider, src=False, help="Form 4 insider transactions from EDGAR")
+    q.add_argument("--days", type=int, default=90)
+    q = add("13f", cmd_13f, symbol=False, src=False, help="13F-HR holdings for a filer, or holder context for an issuer")
+    q.add_argument("symbol", nargs="?", help="issuer ticker")
+    q.add_argument("--filer", help="manager CIK or ticker")
+    q.add_argument("--quarters", type=int, default=2)
+    q.add_argument("--limit", type=int, default=15)
+    q = add("macro", cmd_macro, symbol=False, src=False, help="FRED and Bank of Canada series, or a us/ca/curve preset")
+    q.add_argument("--series", help="comma list, e.g. DGS10,CPIAUCSL or V39079")
+    q.add_argument("--preset", choices=["us", "ca", "curve"], help="us yields and macro, ca policy and bonds, or the US curve")
+    q = add("filing-diff", cmd_filing_diff, src=False, help="paragraph diff of two comparable EDGAR filings")
+    q.add_argument("--form", default="10-Q", help="10-Q or 10-K")
+    q.add_argument("--section", default="all", choices=["risk", "mdna", "policies", "segments", "all"])
+    q.add_argument("--vs", default="yoy", choices=["prior", "yoy"], help="immediately prior filing, or the same quarter a year earlier")
+    q = add("credit", cmd_credit, src=False, help="debt, coverage, and cash flow from EDGAR XBRL")
+    q.add_argument("--rate-shock", dest="rate_shock", type=float, help="basis points applied to debt maturing in the next twelve months")
     q = add("earnings", cmd_earnings, help="EPS history, surprises, next date")
     q.add_argument("--kind", default="all", choices=["history", "surprises", "calendar", "all"]); q.add_argument("--limit", type=int, default=8)
     q = add("estimates", cmd_estimates, help="consensus EPS/revenue, revisions, price targets"); q.add_argument("--limit", type=int, default=8)
@@ -2921,7 +3598,7 @@ def main(argv=None):
     q.add_argument("query", help='e.g. "agreement and plan of merger" "Acme Corp"'); q.add_argument("--forms")
     q.add_argument("--start"); q.add_argument("--end"); q.add_argument("--limit", type=int, default=20)
     q = add("transcripts", cmd_transcripts, help="earnings call transcript (Alpha Vantage)")
-    q.add_argument("--quarter", help="YYYYQn, e.g. 2026Q3"); q.add_argument("--grep"); q.add_argument("--max-chars", type=int, default=20000)
+    q.add_argument("--quarter", help="YYYYQn, e.g. 2026Q3. When omitted, the latest Yahoo earnings date with reported EPS"); q.add_argument("--grep"); q.add_argument("--max-chars", type=int, default=20000)
     q.add_argument("--offset", type=int, default=0); q.add_argument("--save")
     add("doctor", cmd_doctor, symbol=False, src=False, help="show configured sources/keys")
     q = add("constituents", cmd_constituents, src=False,
@@ -2951,9 +3628,23 @@ def main(argv=None):
 
     chart = sp.add_parser("chart", help="render a chart from a local spec")
     chart_sp = chart.add_subparsers(dest="chart_kind", required=True)
+    watch = sp.add_parser("watchlist", help="scan tickers for price moves and new filings")
+    watch_sp = watch.add_subparsers(dest="watch_cmd", required=True)
+    ws = watch_sp.add_parser("scan", parents=[common], help="one row per ticker plus flagged items")
+    ws.add_argument("tickers", nargs="?", help="comma-separated tickers")
+    ws.add_argument("--file", help="ticker file, one symbol per line")
+    ws.add_argument("--since", default="7d", help="window such as 7d or 2w")
+    ws.add_argument("--move-pct", dest="move_pct", type=float, default=5, help="flag absolute moves at least this large")
+    ws.set_defaults(fn=cmd_watchlist)
+    cachep = sp.add_parser("cache", help="response cache under FIN_CACHE_DIR (default ~/.cache/fin-py)")
+    cache_sp = cachep.add_subparsers(dest="cache_cmd", required=True)
+    cache_sp.add_parser("stats", parents=[common], help="file count and bytes").set_defaults(fn=cmd_cache)
+    cache_sp.add_parser("clear", parents=[common], help="delete cached responses").set_defaults(fn=cmd_cache)
+
     ik = chart_sp.add_parser(
         "income-sankey",
         help="income statement as a flow from segments to net profit",
+        parents=[common],
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "Render an income-statement Sankey to PNG (and optional SVG) from a CSV or JSON spec.\n"
@@ -2989,12 +3680,28 @@ def main(argv=None):
     command = a.cmd
     if command == "chart":
         command = f"chart {a.chart_kind}"
-    symbol = getattr(a, "symbol", None) or getattr(a, "query", None) or getattr(a, "index", None) or getattr(a, "from_symbol", None)
+    elif command == "watchlist":
+        command = f"watchlist {a.watch_cmd}"
+    elif command == "cache":
+        command = f"cache {a.cache_cmd}"
+    symbol = getattr(a, "symbol", None) or getattr(a, "query", None) or getattr(a, "index", None) or getattr(a, "from_symbol", None) or getattr(a, "tickers", None) or getattr(a, "filer", None)
+    use_cache = not getattr(a, "no_cache", False) and command not in UNCACHED
+    max_age = a.max_age if getattr(a, "max_age", None) is not None else CACHE_TTL.get(command, 3600)
+    identity = _cache_identity(command, a) if use_cache else None
+    if use_cache:
+        hit = cache_read(identity, max_age)
+        if hit is not None:
+            mark_cache(hit, hit=True, as_of=hit.get("retrieved_at_utc"), command=command)
+            print(json.dumps(hit, indent=1, ensure_ascii=False, default=str))
+            return 0 if hit.get("ok") else 2
     R = Runner(command, symbol)
     try:
         a.fn(a, R)
     except Exception as e:  # last-resort guard: still emit JSON
         R.out["attempts"].append({"source": "fin.py", "status": "error", "message": f"{type(e).__name__}: {e}"})
+    mark_cache(R.out, hit=False, as_of=R.out.get("retrieved_at_utc"), command=command)
+    if use_cache and R.out.get("ok") and R.out.get("retrieved_at_utc"):
+        cache_write(identity, R.out)
     return R.emit()
 
 

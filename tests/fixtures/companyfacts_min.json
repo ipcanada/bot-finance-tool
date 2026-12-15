@@ -1,0 +1,56 @@
+{
+  "entityName": "Example Corp",
+  "facts": {
+    "us-gaap": {
+      "Revenues": {"label": "Revenues", "units": {"USD": [
+        {"val": 1000, "start": "2025-01-01", "end": "2025-12-31", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"},
+        {"val": 250, "start": "2025-07-01", "end": "2025-09-30", "fy": 2025, "fp": "Q3", "form": "10-Q", "filed": "2025-10-30", "accn": "0000000001-25-000009"}
+      ]}},
+      "NetIncomeLoss": {"label": "Net income", "units": {"USD": [
+        {"val": 100, "start": "2025-01-01", "end": "2025-12-31", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}},
+      "EarningsPerShareDiluted": {"label": "Diluted EPS", "units": {"USD/shares": [
+        {"val": 2.5, "start": "2025-01-01", "end": "2025-12-31", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}},
+      "WeightedAverageNumberOfDilutedSharesOutstanding": {"label": "Diluted shares", "units": {"shares": [
+        {"val": 40, "start": "2025-01-01", "end": "2025-12-31", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}},
+      "LongTermDebtNoncurrent": {"label": "Long-term debt", "units": {"USD": [
+        {"val": 800, "end": "2025-12-31", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}},
+      "LongTermDebtCurrent": {"label": "Current debt", "units": {"USD": [
+        {"val": 200, "end": "2025-12-31", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}},
+      "InterestExpense": {"label": "Interest", "units": {"USD": [
+        {"val": 50, "start": "2025-01-01", "end": "2025-12-31", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}},
+      "OperatingIncomeLoss": {"label": "Operating income", "units": {"USD": [
+        {"val": 200, "start": "2025-01-01", "end": "2025-12-31", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}},
+      "DepreciationDepletionAndAmortization": {"label": "D&A", "units": {"USD": [
+        {"val": 20, "start": "2025-01-01", "end": "2025-12-31", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}},
+      "CashAndCashEquivalentsAtCarryingValue": {"label": "Cash", "units": {"USD": [
+        {"val": 90, "end": "2025-12-31", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}},
+      "ShortTermInvestments": {"label": "STI", "units": {"USD": [
+        {"val": 10, "end": "2025-12-31", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}},
+      "NetCashProvidedByUsedInOperatingActivities": {"label": "OCF", "units": {"USD": [
+        {"val": 150, "start": "2025-01-01", "end": "2025-12-31", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}},
+      "PaymentsToAcquirePropertyPlantAndEquipment": {"label": "Capex", "units": {"USD": [
+        {"val": 30, "start": "2025-01-01", "end": "2025-12-31", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}},
+      "LongTermDebtMaturitiesRepaymentsOfPrincipalInNextTwelveMonths": {"label": "Due next year", "units": {"USD": [
+        {"val": 200, "start": "2025-01-01", "end": "2025-12-31", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}},
+      "LongTermDebtMaturitiesRepaymentsOfPrincipalInYearTwo": {"label": "Year two", "units": {"USD": [
+        {"val": 100, "start": "2025-01-01", "end": "2025-12-31", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}},
+      "LongTermDebtMaturitiesRepaymentsOfPrincipalAfterYearFive": {"label": "Thereafter", "units": {"USD": [
+        {"val": 400, "start": "2025-01-01", "end": "2025-12-31", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-01", "accn": "0000000001-26-000001"}
+      ]}}
+    }
+  }
+}

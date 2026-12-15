@@ -1,0 +1,324 @@
+"""Offline checks for the 1.5.0 data commands. Fixtures are fictional."""
+import contextlib
+import datetime as dt
+import io
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import fin
+import fin_ext
+
+ROOT = Path(__file__).resolve().parents[1]
+FIX = Path(__file__).resolve().parent / "fixtures"
+
+
+def _load(name):
+    return (FIX / name).read_text()
+
+
+def _run(argv):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = fin.main(argv)
+    return code, json.loads(buf.getvalue())
+
+
+class FinExtTests(unittest.TestCase):
+    def setUp(self):
+        self._get = fin.requests.get
+        self._sec = fin.sec_get
+        self._cik = fin.resolve_cik
+        self._yf = fin.yf_ticker
+        self._cache = fin.CACHE
+
+    def tearDown(self):
+        fin.requests.get = self._get
+        fin.sec_get = self._sec
+        fin.resolve_cik = self._cik
+        fin.yf_ticker = self._yf
+        fin.CACHE = self._cache
+
+    def test_new_files_have_no_contact_or_key(self):
+        for path in [ROOT / "fin_ext.py", Path(__file__), *FIX.rglob("*")]:
+            text = path.read_text(encoding="utf-8")
+            self.assertIsNone(re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", text), path.name)
+        for path in [ROOT / "fin_ext.py", *FIX.rglob("*")]:
+            self.assertNotIn("SEC_USER_AGENT", path.read_text(encoding="utf-8"), path.name)
+
+    def test_version_and_help_name_the_new_sources(self):
+        self.assertEqual(fin.__version__, "1.5.0")
+        help_text = subprocess.check_output([sys.executable, str(ROOT / "fin.py"), "--help"], text=True)
+        self.assertIn("FRED", help_text)
+        self.assertIn("Bank of Canada", help_text)
+
+    def test_block_stops_without_a_second_request(self):
+        calls = {"n": 0}
+
+        class Resp:
+            status_code = 406
+            text = "captcha just a moment"
+
+            def raise_for_status(self):
+                raise AssertionError("blocked response was retried as success")
+
+        def fake_get(*_a, **_k):
+            calls["n"] += 1
+            return Resp()
+
+        fin.requests.get = fake_get
+        with self.assertRaises(fin.Skip):
+            fin.sec_get("https://data.sec.gov/example")
+        self.assertEqual(calls["n"], 1)
+        self.assertTrue(fin_ext.blocked_response(403, "ok"))
+        self.assertFalse(fin_ext.blocked_response(200, "ordinary filing text"))
+
+    def test_facts_series_and_tie_gap(self):
+        facts = json.loads(_load("companyfacts_min.json"))["facts"]
+        rows = fin_ext.attach_filing_links("0000000001", fin_ext.concept_rows(facts, ["Revenues"]))
+        self.assertEqual(fin_ext.select_period_row(rows, "FY2025")["val"], 1000)
+        comparative = [
+            {"val": 391, "end": "2024-09-28", "start": "2023-10-01", "fy": 2026, "fp": "FY", "form": "10-K", "filed": "2026-11-03"},
+            {"val": 479, "end": "2026-09-26", "start": "2025-09-28", "fy": 2026, "fp": "FY", "form": "10-K", "filed": "2026-11-03"},
+        ]
+        self.assertEqual(fin_ext.select_period_row(comparative, "FY2026")["val"], 479)
+        ytd = [
+            {"val": 900, "end": "2026-06-27", "start": "2025-09-28", "fy": 2026, "fp": "Q3", "form": "10-Q", "filed": "2026-08-01"},
+            {"val": 100, "end": "2026-06-27", "start": "2026-03-29", "fy": 2026, "fp": "Q3", "form": "10-Q", "filed": "2026-08-01"},
+        ]
+        self.assertEqual(fin_ext.select_period_row(ytd, "Q3-2026")["val"], 100)
+        self.assertEqual(fin_ext.select_period_row(rows, "Q3-2025")["val"], 250)
+        self.assertIn("/Archives/edgar/data/1/", rows[0]["filing_url"])
+        self.assertIn("0000000001-26-000001-index.html", rows[0]["filing_url"])
+        grouped = fin_ext.group_by_period(rows)
+        self.assertEqual(grouped[0]["end"], "2025-12-31")
+        wide = fin_ext.compare_pair(100, 110, "revenue")
+        tight = fin_ext.compare_pair(100, 101, "revenue")
+        self.assertTrue(wide["flag"])
+        self.assertEqual(wide["wins"], "edgar")
+        self.assertFalse(tight["flag"])
+        self.assertIsNone(fin_ext.compare_pair(None, 1, "revenue")["gap_pct"])
+
+    def test_tie_command_uses_the_fixture_and_does_not_require_yahoo(self):
+        payload = json.loads(_load("companyfacts_min.json"))
+        fin.resolve_cik = lambda sym, notes: ("0000000001", "EX", "Example Corp")
+        fin.sec_get = lambda url, as_json=True: payload
+        fin.yf_ticker = lambda sym: (_ for _ in ()).throw(RuntimeError("yahoo down"))
+        fin.CACHE = Path(tempfile.mkdtemp())
+        code, out = _run(["tie", "EX", "--period", "FY2025", "--no-cache"])
+        self.assertEqual(code, 0)
+        self.assertFalse(out["cache"]["hit"])
+        lines = {row["line"]: row for row in out["data"]["lines"]}
+        self.assertEqual(lines["revenue"]["edgar"], 1000)
+        self.assertEqual(lines["diluted_eps"]["edgar"], 2.5)
+        self.assertIsNone(lines["revenue"]["yahoo"])
+        self.assertIn("filing_url", lines["revenue"]["edgar_detail"])
+
+    def test_form4_summary_separates_open_market(self):
+        parsed = fin_ext.parse_form4(_load("form4.xml"))
+        self.assertEqual(parsed["insider"], "Example Officer")
+        self.assertIn("Chief Example Officer", parsed["role"])
+        summary = fin_ext.summarize_insider(parsed["transactions"])
+        self.assertEqual(summary["open_market_buys"], 1)
+        self.assertEqual(summary["open_market_buy_value"], 1000)
+        self.assertEqual(summary["open_market_sells"], 1)
+        self.assertEqual(summary["open_market_sell_value"], 480)
+        self.assertEqual(summary["net_open_market_value"], 520)
+        self.assertEqual(summary["grants"], 1)
+        self.assertEqual(summary["exercises"], 1)
+        bought = parsed["transactions"][0]
+        self.assertEqual(bought["holdings_after"], 500)
+        self.assertTrue(bought["open_market"])
+        self.assertFalse(parsed["transactions"][2]["open_market"])
+
+    def test_13f_changes(self):
+        current = fin_ext.parse_13f_infotable(_load("infotable_current.xml"))
+        prior = fin_ext.parse_13f_infotable(_load("infotable_prior.xml"))
+        changes = fin_ext.holdings_changes(current, prior)
+        by_cusip = {row["cusip"]: row for row in changes}
+        self.assertEqual(by_cusip["000000000"]["share_change"], 20)
+        self.assertIsNone(by_cusip["000000001"]["prior_shares"])
+        self.assertEqual(current[0]["name"], "Example Issuer")
+
+    def test_macro_snapshots(self):
+        text = _load("fred_dgs.csv")
+        self.assertEqual(fin_ext.parse_fred_csv("observation_date,DGS10\n2025-12-15,4.05\n", "DGS10"), [("2025-12-15", 4.05)])
+        dgs10 = fin_ext.series_snapshot(fin_ext.parse_fred_csv(text, "DGS10"))
+        dgs2 = fin_ext.series_snapshot(fin_ext.parse_fred_csv(text, "DGS2"))
+        self.assertEqual(dgs10["value"], 4.05)
+        self.assertEqual(dgs10["changes"]["1m"], round(4.05 - 4.00, 4))
+        snaps = {"DGS10": dgs10, "DGS2": dgs2}
+        self.assertEqual(fin_ext.curve_slope(snaps, "DGS10", "DGS2"), round(4.05 - 3.60, 4))
+        boc = json.loads(_load("boc_obs.json"))
+        policy = fin_ext.series_snapshot(fin_ext.parse_boc_json(boc, "V39079"))
+        self.assertEqual(policy["value"], 2.25)
+        cpi = fin_ext.series_snapshot([("2024-12-15", 100.0), ("2025-12-15", 103.0)], cpi=True)
+        self.assertEqual(cpi["changes"]["12m"], 3.0)
+
+    def test_main_filing_html_skips_exhibits_and_report_shards(self):
+        names = ["a10-qexhibit311.htm", "R1.htm", "R10.htm", "aapl-20260627.htm", "0000320193-26-000020-index.html"]
+        self.assertEqual(fin._main_filing_html(names, "aapl-20260627.htm"), "aapl-20260627.htm")
+        self.assertEqual(fin._main_filing_html(names, None), "aapl-20260627.htm")
+
+    def test_filing_diff_and_missing_section(self):
+        prior = fin.html_to_text(_load("filing_prior.html"))
+        current = fin.html_to_text(_load("filing_current.html"))
+        risk = fin_ext.paragraph_diff(fin_ext.extract_section(prior, "risk"), fin_ext.extract_section(current, "risk"))
+        self.assertGreaterEqual(risk["counts"]["changed"], 1)
+        self.assertGreaterEqual(risk["counts"]["added"], 1)
+        self.assertIsNone(fin_ext.extract_section(current, "segments"))
+        policies = fin_ext.paragraph_diff(
+            fin_ext.extract_section(prior, "policies"), fin_ext.extract_section(current, "policies")
+        )
+        self.assertEqual(policies["counts"]["changed"], 0)
+        self.assertNotIn("trailing item", fin_ext.extract_section(prior, "segments").lower())
+
+    def test_credit_metrics_and_rate_shock(self):
+        metrics = fin_ext.credit_metrics({
+            "long_term_debt": 800, "current_debt": 200, "cash": 90, "sti": 10,
+            "ebit": 200, "da": 20, "interest_expense": 50, "ocf": 150, "capex": -30,
+            "maturity_next_12_months": 200,
+        }, rate_shock_bps=100)
+        self.assertEqual(metrics["total_debt"], 1000)
+        self.assertEqual(metrics["ebitda"], 220)
+        self.assertEqual(metrics["fcf"], 120)
+        self.assertEqual(metrics["net_leverage"], round(900 / 220, 3))
+        self.assertEqual(metrics["interest_coverage"], 4.0)
+        self.assertEqual(metrics["interest_coverage_rate_shock"], round(200 / 52, 3))
+        self.assertIn("next twelve months", metrics["rate_shock_assumption"])
+        missing = fin_ext.credit_metrics({"ebit": 10, "interest_expense": 2}, rate_shock_bps=50)
+        self.assertIn("not applied", missing["rate_shock_assumption"])
+        self.assertIsNone(fin_ext.credit_metrics({})["total_debt"])
+
+    def test_credit_command_names_concepts(self):
+        payload = json.loads(_load("companyfacts_min.json"))
+        fin.resolve_cik = lambda sym, notes: ("0000000001", "EX", "Example Corp")
+        fin.sec_get = lambda url, as_json=True: payload
+        fin.CACHE = Path(tempfile.mkdtemp())
+        code, out = _run(["credit", "EX", "--rate-shock", "100", "--no-cache"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out["data"]["lines"]["long_term_debt"]["concept"], "LongTermDebtNoncurrent")
+        self.assertEqual(out["data"]["maturities"]["next_12_months"]["val"], 200)
+        self.assertEqual(out["data"]["metrics"]["interest_coverage_rate_shock"], round(200 / 52, 3))
+        self.assertTrue(any("basis points" in note for note in out["notes"]))
+
+    def test_watchlist_flags_and_since(self):
+        self.assertEqual(fin_ext.parse_since("2w"), 14)
+        row = {"price_move_pct": 6.0, "form4_count": 2, "filings": [{"form": "8-K"}, {"form": "SC 13D/A"}]}
+        flags = fin_ext.flag_watch_row(row, 5)
+        self.assertIn("8-K", flags)
+        self.assertIn("SC 13D", flags)
+        self.assertIn("form 4 x2", flags)
+        quiet = fin_ext.flag_watch_row({"price_move_pct": 1.0, "filings": [], "form4_count": 0}, 5)
+        self.assertEqual(quiet, [])
+        self.assertEqual(fin_ext.price_move([("2026-12-01", 100.0), ("2026-12-08", 110.0)]), 10.0)
+
+    def test_cache_hit_and_stale_quote(self):
+        fin.CACHE = Path(tempfile.mkdtemp())
+        code, stats = _run(["cache", "stats"])
+        self.assertEqual(code, 0)
+        self.assertEqual(stats["data"]["files"], 0)
+        self.assertIn("cache", stats)
+        ident = {"command": "quote", "symbol": "EX"}
+        old = "2026-12-10T16:00:00+00:00"
+        fin.cache_write(ident, {"ok": True, "command": "quote", "symbol": "EX", "retrieved_at_utc": old, "notes": [], "data": {}})
+        hit = fin.cache_read(ident, max_age=10 ** 9)
+        fin.mark_cache(hit, hit=True, as_of=old, command="quote")
+        self.assertTrue(hit["cache"]["hit"])
+        self.assertTrue(hit["stale"])
+        fresh = {"notes": [], "retrieved_at_utc": dt.datetime.now(dt.timezone.utc).isoformat()}
+        fin.mark_cache(fresh, hit=False, as_of=fresh["retrieved_at_utc"], command="quote")
+        self.assertNotIn("stale", fresh)
+        self.assertEqual(fin_ext.trading_days_between("2026-12-11T21:00:00+00:00", dt.date(2026, 12, 14)), 1)
+        self.assertEqual(fin_ext.trading_days_between("2026-12-10T21:00:00+00:00", dt.date(2026, 12, 14)), 2)
+        cleared = fin.cache_clear()
+        self.assertEqual(cleared["removed"], 1)
+
+    def test_transcript_quarter_from_reported_eps(self):
+        today = dt.date(2026, 12, 14)
+        rows = [
+            {"Earnings Date": "2027-01-29", "EPS Estimate": 2.0, "Reported EPS": None},
+            {"Earnings Date": "2026-10-30", "Reported EPS": 1.85},
+            {"Earnings Date": "2026-07-31", "Reported EPS": 1.4},
+            {"Earnings Date": "2026-05-01", "Reported EPS": float("nan")},
+            {"Earnings Date": "2026-01-30", "Reported EPS": 2.4},
+        ]
+        picked = fin_ext.reported_quarter_candidates(rows, today, 12)
+        self.assertEqual([row["quarter"] for row in picked], ["2026Q3", "2026Q2"])
+        self.assertEqual(picked[0]["date"], "2026-10-30")
+        apple = fin_ext.fiscal_quarter_label(dt.date(2026, 1, 29), 9)
+        self.assertEqual(apple, "2026Q1")
+        self.assertEqual(fin_ext.fiscal_quarter_label(dt.date(2026, 1, 30), 12), "2025Q4")
+        self.assertEqual(fin_ext.reported_quarter_candidates([{"Earnings Date": "2026-01-01", "Reported EPS": None}], today), [])
+
+    def test_transcripts_uses_latest_reported_quarter_then_the_prior(self):
+        fin.CACHE = Path(tempfile.mkdtemp())
+        calls = []
+
+        class Frame:
+            empty = False
+
+            def reset_index(self):
+                return self
+
+            @property
+            def columns(self):
+                return ["Earnings Date", "Reported EPS"]
+
+            @columns.setter
+            def columns(self, _value):
+                pass
+
+            def to_dict(self, orient="records"):
+                return [
+                    {"Earnings Date": "2026-10-30", "Reported EPS": 1.85},
+                    {"Earnings Date": "2026-07-31", "Reported EPS": 1.40},
+                    {"Earnings Date": "2027-01-29", "Reported EPS": None},
+                ]
+
+        class Ticker:
+            info = {"lastFiscalYearEnd": dt.datetime(2025, 12, 31, tzinfo=dt.timezone.utc).timestamp()}
+
+            def get_earnings_dates(self, limit=16):
+                return Frame()
+
+        def fake_av(function, **params):
+            calls.append(params.get("quarter"))
+            if params.get("quarter") == "2026Q3":
+                return {"transcript": []}, "https://example.test/empty"
+            return {"transcript": [{"speaker": "Example", "title": "CEO", "content": "Demand held up."}]}, "https://example.test/prior"
+
+        fin.yf_ticker = lambda _symbol: Ticker()
+        fin.av_data = fake_av
+        code, out = _run(["transcripts", "EX", "--no-cache"])
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, ["2026Q3", "2026Q2"])
+        self.assertEqual(out["data"]["quarter"], "2026Q2")
+        self.assertTrue(any("Resolved quarter 2026Q3" in note and "2026-10-30" in note for note in out["notes"]))
+        self.assertTrue(any("trying 2026Q2" in note for note in out["notes"]))
+
+    def test_transcripts_explicit_quarter_skips_yahoo(self):
+        fin.CACHE = Path(tempfile.mkdtemp())
+        fin.yf_ticker = lambda _symbol: (_ for _ in ()).throw(AssertionError("earnings dates should not be read"))
+        fin.av_data = lambda function, **params: (
+            {"transcript": [{"speaker": "A", "title": "B", "content": "words"}]},
+            "https://example.test/q",
+        )
+        code, out = _run(["transcripts", "EX", "--quarter", "2024Q1", "--no-cache"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out["data"]["quarter"], "2024Q1")
+        self.assertFalse(any("Resolved quarter" in note for note in out["notes"]))
+
+    def test_missing_keys_do_not_raise(self):
+        self.assertEqual(fin_ext.parse_form4("<ownershipDocument></ownershipDocument>")["transactions"], [])
+        self.assertIsNone(fin_ext.select_period_row([], "latest"))
+        self.assertIsNone(fin_ext.series_snapshot([]))
+        self.assertEqual(fin_ext.paragraph_diff(None, None)["counts"]["added"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

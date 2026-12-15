@@ -1,6 +1,6 @@
 # bot-finance-tool
 
-Data tools for a Grok Bot finance research analyst template. `fin.py` is a market-data CLI that prints JSON from SEC EDGAR, Yahoo Finance, Google Finance, Alpha Vantage, Finnhub, and SEDAR+ (Canadian issuers that do not file with the SEC). `xlsx/` holds small helpers for spreadsheet models.
+Data tools for a Grok Bot finance research analyst template. `fin.py` is a market-data CLI that prints JSON from SEC EDGAR, Yahoo Finance, Google Finance, Alpha Vantage, Finnhub, SEDAR+ (Canadian issuers that do not file with the SEC), FRED, and the Bank of Canada Valet API. `xlsx/` holds small helpers for spreadsheet models.
 
 ## Install
 
@@ -44,6 +44,8 @@ quarterly-report analysis and M&A work.
 | Finnhub | `FINNHUB_API_KEY` | peers, company news, EPS surprises, as-reported financials, recommendation trends | free tier 60/min, US-centric; transcripts, estimates, candles are premium |
 | SEC EDGAR | none (set `SEC_USER_AGENT="Name email"`) | filing lists, filing/exhibit text, as-filed XBRL facts, full-text search | US registrants + foreign filers (40-F/20-F/6-K); 10 req/s fair-access |
 | SEDAR+ (public website) | none | recent filings for a Canadian issuer that is not an SEC registrant: interim and annual financial statements, MD&A, annual information form, news releases, material change reports; one document download when you already have a `sedarplus.ca` URL | no public API; terms prohibit robots, scraping, automated search, and databases; one request per lookup, at least 5 seconds apart; a captcha or layout change fails the command. See below |
+| FRED (public CSV) | none | US yields, policy rate, CPI, unemployment: `https://fred.stlouisfed.org/graph/fredgraph.csv?id=SERIES` | no API key; a 403, 406, or block page stops that series |
+| Bank of Canada Valet | none | policy rate, Government of Canada benchmark yields, CPI: `https://www.bankofcanada.ca/valet/` | no API key; a 403, 406, or block page stops that series |
 
 Interlisted Canadian issuers (RY, TD, SHOP, BN, ...) still resolve from `RY.TO` to the US ticker on EDGAR, with a note to confirm the issuer. `filings` calls SEDAR+ only when that EDGAR lookup has no CIK: a `.TO` / `.V` / `.NE` / `.CN` ticker such as `CSU.TO` or `DOL.TO`, or a company name. A base ticker that belongs to a different SEC registrant (for example `NA.TO` matching Nano Labs, or `L.TO` matching Loews) stays on EDGAR with the confirmation note. Pass `--source sedarplus` to force the Canadian site.
 
@@ -87,7 +89,15 @@ Tickers are Yahoo-style: `AAPL`, `BRK-B`, `RY.TO`, `SHOP.TO`, `XYZ.V`. EDGAR com
 | `quote` | yahoo → google → finnhub → alphavantage | `fin.py quote RY.TO --compare` (cross-checks, flags >1% gaps) |
 | `profile` | yahoo → finnhub → alphavantage | `fin.py profile AAPL` |
 | `financials` | yahoo → alphavantage → finnhub (as-reported) | `fin.py financials AAPL --statement income --period quarterly --limit 8` |
-| `facts` | sec_edgar (XBRL as filed, with accession numbers) | `fin.py facts AAPL --concept RevenueFromContractWithCustomerExcludingAssessedTax --forms 10-Q` |
+| `facts` | sec_edgar (XBRL as filed, with accession numbers, filing link, and `by_period`) | `fin.py facts AAPL --concept RevenueFromContractWithCustomerExcludingAssessedTax,NetIncomeLoss --forms 10-Q` |
+| `tie` | sec_edgar companyfacts, then Yahoo `financials` for the same period | `fin.py tie AAPL --period latest` |
+| `insider` | sec_edgar Form 4 XML | `fin.py insider AAPL --days 90` |
+| `13f` | sec_edgar 13F-HR for `--filer`, else Yahoo holders plus a CUSIP mention when one is known | `fin.py 13f --filer 0001067983 --quarters 2` |
+| `macro` | FRED, or Bank of Canada Valet for `V` series and `--preset ca` | `fin.py macro --preset us` |
+| `filing-diff` | sec_edgar HTML of two filings of the same form | `fin.py filing-diff AAPL --form 10-Q --section risk --vs yoy` |
+| `credit` | sec_edgar XBRL | `fin.py credit AAPL --rate-shock 100` |
+| `watchlist scan` | Yahoo prices and estimates, then EDGAR filings | `fin.py watchlist scan AAPL,MSFT --since 7d --move-pct 5` |
+| `cache` | local files under `FIN_CACHE_DIR` (default `~/.cache/fin-py`) | `fin.py cache stats` |
 | `earnings` | yahoo → finnhub → alphavantage | `fin.py earnings RY.TO --kind surprises` (`history`/`calendar`/`all`) |
 | `estimates` | yahoo → alphavantage → finnhub | `fin.py estimates AAPL` (EPS/revenue consensus, revisions, price targets) |
 | `peers` | finnhub → yahoo (industry constituents, needs pruning) | `fin.py peers AAPL --limit 15` |
@@ -100,17 +110,37 @@ Tickers are Yahoo-style: `AAPL`, `BRK-B`, `RY.TO`, `SHOP.TO`, `XYZ.V`. EDGAR com
 | `sedar` | sedarplus | `fin.py sedar DOL.TO --forms "annual information form,MD&A" --limit 10` |
 | `sedar --document` | sedarplus | `fin.py sedar DOL.TO --document 'https://www.sedarplus.ca/...' --save filing.pdf` |
 | `search` | sec_edgar full-text | `fin.py search '"agreement and plan of merger"' --forms 8-K --start 2026-01-01` |
-| `transcripts` | alphavantage → finnhub (premium) | `fin.py transcripts IBM --quarter 2024Q1 --grep guidance` |
+| `transcripts` | alphavantage → finnhub (premium). With no `--quarter`, the latest Yahoo earnings date that has a reported EPS, then the one before it if that transcript is empty | `fin.py transcripts AAPL` or `fin.py transcripts IBM --quarter 2024Q1 --grep guidance` |
 | `constituents` | registry order: Wikipedia table, then fallback (Slickcharts, SPDR XLSX, iShares Canada CSV), then a user file | `fin.py constituents tsx60` |
 | `earnings-calendar` | Finnhub calendar if `FINNHUB_API_KEY` is set, else Yahoo screener (US/CA), then per-ticker Yahoo dates for names the bulk pass missed | `fin.py earnings-calendar --index sp500 --from 2026-12-01 --to 2026-12-04` |
 | `chart income-sankey` | a CSV/JSON spec, or `financials` when `--from` is set | `fin.py chart income-sankey --spec examples/spacex-q3-2026-income-sankey.json --out chart.png` |
-| `doctor` | local | key/UA status, and whether charting is installed |
+| `doctor` | local, plus one FRED CSV request and one Bank of Canada request | key/UA status, cache directory, FRED and Bank of Canada reachability, charting |
 
 Useful XBRL concepts: `Revenues`, `RevenueFromContractWithCustomerExcludingAssessedTax`,
 `NetIncomeLoss`, `EarningsPerShareDiluted`, `OperatingIncomeLoss`, `CashAndCashEquivalentsAtCarryingValue`,
 `LongTermDebt`, `WeightedAverageNumberOfDilutedSharesOutstanding`; IFRS filers (`ifrs-full`):
 `Revenue`, `ProfitLoss`, `ProfitLossAttributableToOwnersOfParent`, `DilutedEarningsLossPerShare`.
 Run `fin.py facts TICKER` with no `--concept` to list everything a company reports.
+
+## Tie-out, filings, credit, macro, and the cache
+
+`facts --concept` repeats a concept once per as-filed period. Each value includes `form`, `accn`, `filed`, `fy`, `fp`, and `filing_url`. `by_period` groups those rows by period end.
+
+`tie AAPL --period FY2025` (or `latest`, or `Q3-2026`) reads revenue, net income, diluted EPS, and diluted shares from companyfacts and compares them with Yahoo for that period. `gap_pct` is the absolute difference divided by the filing value. `flag` is true when that gap is over 2%. The filing value wins.
+
+`insider AAPL --days 90` parses Form 4 XML: insider name, role, date, transaction code, shares, price, value, holdings after, and a link. The summary separates open-market P and S dollars and counts from grants (A, G) and exercises (M, X).
+
+`13f --filer 0001067983 --quarters 2` lists top positions from the latest 13F-HR information tables and the change versus the prior table. `13f AAPL` does not crawl every filer. It returns the holder table this tool already uses and, when a CUSIP is present, EDGAR full-text mentions of that CUSIP. 13F-HR lags the quarter by up to 45 days and omits small and confidential positions.
+
+`macro --preset us` returns DGS3MO, DGS2, DGS10, DGS30, T10Y2Y, CPIAUCSL, FEDFUNDS, and UNRATE, each with the latest value and 1-month, 3-month, and 12-month changes, plus the 10-year minus 2-year slope. CPI changes are year-over-year percent; yields are level changes. `--preset ca` uses Bank of Canada series V39079 (policy rate), BD.CDN.2YR.DQ.YLD, BD.CDN.5YR.DQ.YLD, BD.CDN.10YR.DQ.YLD (benchmark bonds), and V41690973 (CPI). `--preset curve` is the US Treasury curve. `--series DGS10,V39079` fetches a custom list.
+
+`filing-diff AAPL --form 10-Q --vs yoy --section all` compares the latest filing with the same fiscal quarter a year earlier (`--vs prior` uses the immediately previous filing of that form). It looks for Item 1A, MD&A (Item 7 or Item 2), the accounting-policies note, and the segment note. Output is paragraph-level added, removed, and changed text with a similarity score, a count summary, and both accession links. A missing section is named in `notes` and the command continues.
+
+`credit RY.TO` returns total debt, current and long-term debt, the maturity schedule, interest expense, EBIT, EBITDA (EBIT plus depreciation and amortization), cash and short-term investments, operating cash flow, capex, free cash flow, net leverage, and interest coverage. Each line names its concept and period. `--rate-shock 100` adds `100` basis points on principal due in the next twelve months and recomputes coverage. The note states that assumption. Other debt keeps the reported interest expense.
+
+`watchlist scan AAPL,MSFT --since 7d --move-pct 5` returns one row per ticker: the price move, new 8-K (with item numbers), 10-Q, 10-K, and SC 13D/G filings, a Form 4 count, consensus fields when Yahoo has them, and the next earnings date. `flagged` lists tickers whose move is at least `--move-pct` or that have one of those filings. `--file tickers.txt` reads one symbol per line.
+
+Responses are cached under `~/.cache/fin-py` (`FIN_CACHE_DIR` overrides it), keyed by command, arguments, and source, and they store `retrieved_at_utc`. Default lifetimes are 15 minutes for quotes and watchlist scans, 24 hours for financials, facts, tie, and credit, 1 hour for filings, insider, and filing-diff, and 6 hours for macro and 13F. `--no-cache` skips the cache. `--max-age SECONDS` overrides the lifetime. Every JSON object includes `cache` with `hit`, `as_of_utc`, and `age_seconds`. A quote older than one trading day also sets `stale` to true. `fin.py cache stats` and `fin.py cache clear` manage that store. `doctor` prints the cache directory and whether FRED and the Bank of Canada answered.
 
 ## Index constituents and the earnings calendar
 
@@ -173,6 +203,11 @@ If matplotlib is missing, the command still prints JSON and exits 2. The message
 
 Only Alpha Vantage has free transcripts (`EARNINGS_CALL_TRANSCRIPT`, needs your key; the `demo`
 key works only for IBM 2024Q1). Yahoo, Google and EDGAR have none; Finnhub's are premium.
+`fin.py transcripts AAPL` with no `--quarter` reads Yahoo earnings dates, takes the most recent
+past date that has a reported EPS, and labels that fiscal quarter (for example `2026Q1`). The label uses
+Yahoo's `lastFiscalYearEnd` when the profile has it, otherwise a December year end. The resolved
+quarter is written in `notes`. If that quarter comes back empty, the command tries the prior
+reported earnings date once. An explicit `--quarter` is sent as given.
 Fallback: the earnings press release / CFO commentary in the 8-K Exhibit 99.1 via `filings --document`.
 
 ## Tested 2026-11-25, SEDAR+ rechecked 2026-11-26

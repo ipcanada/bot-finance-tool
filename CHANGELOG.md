@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.5.0 — 2026-12-14
+
+### Added
+
+- `facts --concept` returns the as-filed series with form, accession, filed date, fiscal year and period, an EDGAR filing link, and a `by_period` grouping.
+- `tie` compares EDGAR revenue, net income, diluted EPS, and diluted shares with Yahoo for `latest`, `FY2025`, or `Q3-2026`, and flags a gap over 2%. The filing value wins. Comparative columns repeated in a later filing are not used, and a quarterly total is the single quarter rather than the year-to-date figure.
+- `transcripts` with no `--quarter` uses the latest Yahoo earnings date that has a reported EPS, notes that quarter, and tries the prior reported quarter once if the first transcript is empty.
+- A response cache in `~/.cache/fin-py` (`FIN_CACHE_DIR`), with per-command lifetimes, `--no-cache`, `--max-age`, a `cache` object on every result, a stale quote note after one trading day, and `cache stats` / `cache clear`.
+- `insider` parses Form 4 XML and summarizes open-market buys and sells apart from grants and exercises.
+- `13f` shows a filer's top 13F-HR positions and quarter-over-quarter changes. An issuer ticker uses existing holder data, with an explicit note on the 45-day lag and coverage.
+- `macro` reads FRED's public CSV and the Bank of Canada Valet API, including `us`, `ca`, and `curve` presets.
+- `filing-diff` diffs Item 1A, MD&A, accounting policies, and the segment note between two comparable filings.
+- `credit` builds leverage and coverage from XBRL, including the debt maturity schedule and an optional `--rate-shock`.
+- `watchlist scan` reports the price move, new EDGAR filings, available estimate fields, and the next earnings date for each ticker.
+- `doctor` reports the cache directory and whether FRED and the Bank of Canada answered.
+
 ## 1.4.2 — 2026-12-01
 
 ### Added

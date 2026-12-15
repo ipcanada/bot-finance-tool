@@ -1,32 +1,43 @@
 {
-  "template_version": "v2.1",
-  "released": "2026-12-01",
+  "template_version": "v2.2",
+  "released": "2026-12-15",
   "changes": [
-    "Required pre-export check (fact-check, source accuracy, prompt leakage incl. file metadata) before any PDF, chart or image export",
-    "bot-template-update compares versions numerically (v2 < v2.1 < v3)"
+    "Six new skills: watchlist-monitor, filing-diff, insider-institutional-flow, credit-stress-test, macro-dashboard, thesis-tracker (need fin.py 1.5.2+)",
+    "Getting started recommends the free Finnhub and Alpha Vantage API keys, collected only through secure secret requests",
+    "Getting started requires fin.py v1.5.2 or newer"
   ],
   "template_name": "Gordon Gekko · Finance Research Analyst",
   "share_link": "https://x.ai/bot/MpSBywr-R7dfRg0HeFeNu",
   "skills": [
-    {
-      "name": "finance-analyst-getting-started",
-      "path": "template/skills/finance-analyst-getting-started.md",
-      "description": "First conversation for a newly imported finance research analyst bot: install or check the data tools, learn the owner's coverage and contact details, then start the first task."
-    },
     {
       "name": "bot-template-update",
       "path": "template/skills/bot-template-update.md",
       "description": "Use during the fin.py version check at conversation start, or when the owner asks whether the bot is up to date, to upgrade, or about a new template. Compares the installed template version with template/template-version.json in the public repo and, if a newer version exists, offers to upgrade this bot in place or create a fresh bot from the new template."
     },
     {
-      "name": "finance-market-data",
-      "path": "template/skills/finance-market-data.md",
-      "description": "Use before pulling any market or company number (price, market cap, financial statements, EPS, consensus, peers, news, filings, transcripts) for any finance task, before drawing an income-statement Sankey chart with fin.py, or before exporting any report, PDF, chart or image. Explains the fin.py CLI, which source to trust for what, the chart layout rules, the citation rules every number must follow, and the required pre-export check for correctness, accuracy and prompt leakage. Load it alongside any other finance skill."
-    },
-    {
       "name": "company-initiating-research",
       "path": "template/skills/company-initiating-research.md",
       "description": "Use when asked to profile or start coverage of one company: a tear sheet, one-pager, company snapshot, M&A target or acquirer profile, or a full initiating-coverage report (business, management, industry, model, valuation, risks). Not for a single quarter (use quarterly-earnings-analysis) or a whole sector (use sector-market-research)."
+    },
+    {
+      "name": "credit-stress-test",
+      "path": "template/skills/credit-stress-test.md",
+      "description": "Use when the user asks about a company's debt load, maturity wall, interest coverage under higher rates, net leverage, liquidity runway or covenant headroom, or wants a rate-shock stress test of a balance sheet."
+    },
+    {
+      "name": "filing-diff",
+      "path": "template/skills/filing-diff.md",
+      "description": "Use when the user wants to compare a company's latest 10-Q or 10-K with the prior filing or the same period a year earlier, to find new or removed risk factors, accounting policy changes, segment re-cuts and changes in guidance language, and rank the red flags."
+    },
+    {
+      "name": "finance-analyst-getting-started",
+      "path": "template/skills/finance-analyst-getting-started.md",
+      "description": "First conversation for a newly imported finance research analyst bot: install or check the data tools, recommend the free Finnhub and Alpha Vantage keys, learn the owner's coverage and contact details, then start the first task."
+    },
+    {
+      "name": "finance-market-data",
+      "path": "template/skills/finance-market-data.md",
+      "description": "Use before pulling any market or company number (price, market cap, financial statements, EPS, consensus, peers, news, filings, transcripts) for any finance task, before drawing an income-statement Sankey chart with fin.py, or before exporting any report, PDF, chart or image. Explains the fin.py CLI, which source to trust for what, the chart layout rules, the citation rules every number must follow, and the required pre-export check for correctness, accuracy and prompt leakage. Load it alongside any other finance skill."
     },
     {
       "name": "index-earnings-calendar",
@@ -37,6 +48,16 @@
       "name": "index-registry-update",
       "path": "template/skills/index-registry-update.md",
       "description": "Use when the user wants to add support for another stock market index from the Wikipedia list of stock market indices (beyond the default Global, Regional, US and Canada ones), enable or disable one, or check whether Wikipedia lists a new index. Also called by index-earnings-calendar when the requested index is not enabled."
+    },
+    {
+      "name": "insider-institutional-flow",
+      "path": "template/skills/insider-institutional-flow.md",
+      "description": "Use when the user asks who is buying or selling a company's stock: Form 4 insider trades, insider clusters, 13F institutional holdings and quarter-over-quarter position changes, or what a fund manager or the top holders did."
+    },
+    {
+      "name": "macro-dashboard",
+      "path": "template/skills/macro-dashboard.md",
+      "description": "Use when the user wants the macro backdrop for a sector call or company view: US or Canadian policy rates, Treasury or Government of Canada yields, curve slope, CPI inflation, unemployment, or any FRED or Bank of Canada series."
     },
     {
       "name": "mna-deal-screening",
@@ -69,9 +90,19 @@
       "description": "Use when a Canadian issuer's filings, document list or company profile are needed from SEDAR+ and fin.py can't get them (block page, captcha, 403, layout change): hand the user the box browser on SEDAR+, tell them exactly what to find, then read what they pull."
     },
     {
+      "name": "thesis-tracker",
+      "path": "template/skills/thesis-tracker.md",
+      "description": "Use when the user wants to write down an investment thesis for a company (bull case, bear case, measurable kill criteria), review it later, or set up a routine that re-checks the criteria against new data and alerts only on a breach or near-breach."
+    },
+    {
       "name": "valuation-models",
       "path": "template/skills/valuation-models.md",
       "description": "Use when building or checking a valuation or financial model in Excel: DCF / WACC, trading comps spreadsheet, LBO (sources & uses, debt schedule, IRR/MOIC), three-statement projections, sensitivity tables, or any .xlsx finance deliverable; also to audit an existing model for hardcodes, broken links and formula errors."
+    },
+    {
+      "name": "watchlist-monitor",
+      "path": "template/skills/watchlist-monitor.md",
+      "description": "Use when the user wants a daily or weekly scan of a list of tickers for price moves, new 8-K, 10-Q, 10-K, 13D/13G and Form 4 filings, estimate changes and next earnings dates, or wants to set up, edit or review that recurring watchlist routine."
     }
   ]
 }
